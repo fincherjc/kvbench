@@ -78,16 +78,27 @@ class Tier:
         self.be = make_backend(cfg, meta["object_bytes"], self.get_inflight, self.put_inflight, a.rdma_register)
         self.gsem = asyncio.Semaphore(self.get_inflight)
         self.psem = asyncio.Semaphore(self.put_inflight)
-        # local tiers are private to one GPU server: keep nodes apart even on one test directory
+        # local tiers are private to one virtual/physical node: namespace by vnode when present
+        # so colocated virtual nodes on the same physical host never collide on local NVMe
+        self.run_id = a.run_id
+        self.node = a.node
         self.prefix = f"{a.run_id}/n{a.node}" if name == "local" else a.run_id
         self.nobj = meta["objects_per_block_per_rank"]
         self.queued = {"bytes": 0, "items": collections.OrderedDict(), "seq": 0}
         self.dropped = {"batches": 0, "objects": 0, "bytes": 0}
         self.wq = None
 
-    def keys(self, blocks):
+    def prefix_for(self, vnode=None):
+        if self.name != "local":
+            return self.run_id
+        if vnode is None:
+            return self.prefix
+        return f"{self.run_id}/v{vnode}"
+
+    def keys(self, blocks, vnode=None):
         m = self.meta
-        return [object_key(self.prefix, m["model"], m["chunk_tokens"], m["tp"], b, s, self.rank)
+        pfx = self.prefix_for(vnode)
+        return [object_key(pfx, m["model"], m["chunk_tokens"], m["tp"], b, s, self.rank)
                 for b in blocks for s in range(self.nobj)]
 
 
@@ -109,21 +120,35 @@ async def rank_main(a, rank, meta, reqs, cfgs):
         json.dump(stats, open(os.path.join(a.out, f"{tag}_stats.json"), "w"), indent=1)
 
     # ---------- untimed modes (one tier) ----------
-    def read_set(tier, limit_gib):
-        blocks = list(dict.fromkeys(b for r in reqs for b in r[f"get_{tier}"]))
+    def key_set(t, tier, limit_gib, include_puts=False):
+        pairs, seen = [], set()
+        for r in reqs:
+            vn = r.get("vnode") if tier == "local" else None
+            for b in r[f"get_{tier}"]:
+                item = (vn, b)
+                if item not in seen:
+                    seen.add(item)
+                    pairs.append(item)
         if limit_gib:
-            blocks = blocks[:int(limit_gib * 1024 ** 3 // (obj_bytes * T[tier].nobj * meta["tp"]))]
-        return blocks
+            cap = int(limit_gib * 1024 ** 3 // (obj_bytes * t.nobj * meta["tp"]))
+            pairs = pairs[:cap]
+        if include_puts and not limit_gib:
+            for r in reqs:
+                vn = r.get("vnode") if tier == "local" else None
+                for _, bs in r[f"put_{tier}"]:
+                    for b in bs:
+                        item = (vn, b)
+                        if item not in seen:
+                            seen.add(item)
+                            pairs.append(item)
+        return [k for vn, b in pairs for k in t.keys([b], vnode=vn)]
 
     if a.mode in ("prepopulate", "cleanup", "ceiling") and a.tier not in tiers_of(meta):
         raise SystemExit(f"schedule has tiers {tiers_of(meta)}; --tier {a.tier} is not one of them")
 
     if a.mode in ("prepopulate", "cleanup"):
         t = T[a.tier]
-        blocks = read_set(a.tier, a.limit_gib)
-        if a.mode == "cleanup" and not a.limit_gib:
-            blocks = list(dict.fromkeys(blocks + [b for r in reqs for _, bs in r[f"put_{a.tier}"] for b in bs]))
-        keys = t.keys(blocks)
+        keys = key_set(t, a.tier, a.limit_gib, include_puts=(a.mode == "cleanup"))
         errs = 0
 
         async def op(k):
@@ -170,7 +195,7 @@ async def rank_main(a, rank, meta, reqs, cfgs):
     # ---------- ceiling (one tier) ----------
     if a.mode == "ceiling":
         t = T[a.tier]
-        keys = t.keys(read_set(a.tier, a.limit_gib))
+        keys = key_set(t, a.tier, a.limit_gib)
         if not keys:
             print(f"[{tag}] ceiling: no {a.tier} GET keys in schedule", flush=True)
             return finish()
@@ -201,33 +226,34 @@ async def rank_main(a, rank, meta, reqs, cfgs):
     fput = open(os.path.join(a.out, f"{tag}_put.csv"), "w", buffering=_BUF)
     fput.write("tier,op,rid,sched,start,done,nobj,bytes,errors,dropped\n")
 
-    async def lookups(t, blocks, planned, rid):
+    async def lookups(t, blocks, planned, rid, vnode=None):
         if not blocks or a.no_lookups:
             return 0, 0, 0
-        lk = [(b, k) for b in blocks for k in t.keys([b])]
+        lk = [(b, k) for b in blocks for k in t.keys([b], vnode=vnode)]
         res = await asyncio.gather(*(obj_op(t, "h", k, rid) for _, k in lk))
         miss = sum(st == "404" and b in planned for (b, _), (_, st) in zip(lk, res))
         err = sum(st.startswith("err") for _, st in res)
         return len(lk), miss, err
 
-    async def gets(t, blocks, rid):
-        res = await asyncio.gather(*(obj_op(t, "g", k, rid) for k in t.keys(blocks)))
+    async def gets(t, blocks, rid, vnode=None):
+        res = await asyncio.gather(*(obj_op(t, "g", k, rid) for k in t.keys(blocks, vnode=vnode)))
         return (len(res), sum(n for n, _ in res), sum(st == "404" for _, st in res),
                 sum(st.startswith("err") for _, st in res), time.time())
 
     async def do_req(r, sched):
         issue = time.time()
         rid = r["rid"]
+        vnode = r.get("vnode")
         nl = {n: 0 for n in TIERS}
         miss = {n: 0 for n in TIERS}
         errors = 0
         lk_end = {}
         for n in names:                                       # local first, then shared
-            nl[n], miss[n], e = await lookups(T[n], r[f"lookup_{n}"], set(r[f"get_{n}"]), rid)
+            nl[n], miss[n], e = await lookups(T[n], r[f"lookup_{n}"], set(r[f"get_{n}"]), rid, vnode=vnode)
             errors += e
             lk_end[n] = time.time()
         lookup_done = time.time()
-        jobs = {n: gets(T[n], r[f"get_{n}"], rid) for n in names if r[f"get_{n}"]}
+        jobs = {n: gets(T[n], r[f"get_{n}"], rid, vnode=vnode) for n in names if r[f"get_{n}"]}
         out = dict(zip(jobs, await asyncio.gather(*jobs.values())))
         ng = {n: out[n][0] if n in out else 0 for n in TIERS}
         by = {n: out[n][1] if n in out else 0 for n in TIERS}
@@ -241,8 +267,8 @@ async def rank_main(a, rank, meta, reqs, cfgs):
                    f"{dn['local']:.6f},{dn['shared']:.6f},{nl['local']},{nl['shared']},{ng['local']},{ng['shared']},"
                    f"{by['local']},{by['shared']},{miss['local']},{miss['shared']},{errors}\n")
 
-    async def write_batch(t, op, rid, blocks, sched):
-        keys = t.keys(blocks)
+    async def write_batch(t, op, rid, blocks, sched, vnode=None):
+        keys = t.keys(blocks, vnode=vnode)
         start, errs = time.time(), 0
 
         async def one(k):
@@ -266,15 +292,15 @@ async def rank_main(a, rank, meta, reqs, cfgs):
             if item is None:
                 t.wq.task_done()
                 return
-            seq, op, rid, blocks, sched, nbytes = item
+            seq, op, rid, blocks, sched, nbytes, vnode = item
             try:
-                await write_batch(t, op, rid, blocks, sched)
+                await write_batch(t, op, rid, blocks, sched, vnode=vnode)
             finally:
                 t.queued["bytes"] -= nbytes
                 t.queued["items"].pop(seq, None)
                 t.wq.task_done()
 
-    def enqueue_write(t, op, rid, blocks, sched):
+    def enqueue_write(t, op, rid, blocks, sched, vnode=None):
         q = t.queued
         nbytes = len(blocks) * t.nobj * obj_bytes if op == "put" else 0
         lag = time.time() - next(iter(q["items"].values())) if q["items"] else 0.0
@@ -289,7 +315,7 @@ async def rank_main(a, rank, meta, reqs, cfgs):
         q["bytes"] += nbytes
         q["seq"] += 1
         q["items"][q["seq"]] = sched
-        t.wq.put_nowait((q["seq"], op, rid, blocks, sched, nbytes))
+        t.wq.put_nowait((q["seq"], op, rid, blocks, sched, nbytes, vnode))
 
     workers = []
     for t in T.values():
@@ -324,7 +350,7 @@ async def rank_main(a, rank, meta, reqs, cfgs):
             if len(reads) > 4096:
                 reads = [x for x in reads if not x.done()]
         else:
-            enqueue_write(T[tier], kind, r["rid"], blocks, sched)
+            enqueue_write(T[tier], kind, r["rid"], blocks, sched, vnode=r.get("vnode"))
 
     n_reads = sum(1 for e in ev if e[2] == "read")
     abandoned_reads = 0

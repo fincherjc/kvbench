@@ -9,3 +9,4 @@ logs/
 curves/
 .pytest_cache/
 *.log
+bin/

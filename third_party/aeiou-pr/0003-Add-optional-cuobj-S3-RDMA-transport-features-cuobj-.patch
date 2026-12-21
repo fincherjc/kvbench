@@ -1,0 +1,1618 @@
+From 3177b33ca3c9b7f45677b696b9809e21c34929d4 Mon Sep 17 00:00:00 2001
+From: Hawkeye <hawkeye@localhost>
+Date: Sun, 20 Dec 2026 20:33:05 -0500
+Subject: [PATCH 3/3] Add optional cuobj S3/RDMA transport (--features cuobj,
+ --s3 rdma)
+
+- Add optional Cargo feature `cuobj = ["object"]` (OFF by default, zero new external crates so `--locked` stays intact for both default and RDMA builds).
+- Add thin C shim (`csrc/cuobj_shim.c`, built via `build.rs` with system `cc`/`ar` only when `cuobj` is enabled) that dynamically loads `libcuobjclient.so.1` via `dlopen`/`dlsym` with zero compile-time CUDA dependency, matching the exact Itanium C++ ABI symbols of `cuObjClient`.
+- Add `src/cuobj.rs`: pre-registered page-aligned host buffer pool (`RegisteredPool`), pure-Rust AWS SigV4 signing carrying `x-amz-rdma-token` and `UNSIGNED-PAYLOAD`, strict `x-amz-rdma-reply` validation with no silent TCP fallback, and unit tests with a local mock HTTP server + mock RDMA provider.
+- Wire `--s3 rdma` in `backend.rs`, `object.rs`, `endpoint.rs`, and `main.rs`: clean error when built without `--features cuobj`, loud error without TCP fallback when `libcuobjclient.so` is unavailable.
+---
+ runner/aeiou/Cargo.toml        |    1 +
+ runner/aeiou/build.rs          |   33 +
+ runner/aeiou/csrc/cuobj_shim.c |  189 ++++++
+ runner/aeiou/src/backend.rs    |   15 +
+ runner/aeiou/src/cuobj.rs      | 1029 ++++++++++++++++++++++++++++++++
+ runner/aeiou/src/endpoint.rs   |   10 +
+ runner/aeiou/src/lib.rs        |    2 +
+ runner/aeiou/src/main.rs       |   15 +-
+ runner/aeiou/src/object.rs     |   59 +-
+ runner/aeiou/tests/object.rs   |   39 ++
+ 10 files changed, 1386 insertions(+), 6 deletions(-)
+ create mode 100644 runner/aeiou/csrc/cuobj_shim.c
+ create mode 100644 runner/aeiou/src/cuobj.rs
+
+diff --git a/runner/aeiou/Cargo.toml b/runner/aeiou/Cargo.toml
+index 5d1780ba..49134479 100644
+--- a/runner/aeiou/Cargo.toml
++++ b/runner/aeiou/Cargo.toml
+@@ -49,6 +49,7 @@ crc32c = { version = "0.6", optional = true }
+ default = ["object", "formats"]
+ object = ["dep:object_store", "dep:tokio", "dep:futures", "dep:bytes", "dep:rustls"]
+ formats = ["dep:crc32c"]
++cuobj = ["object"]
+ 
+ [[test]]
+ name = "all"
+diff --git a/runner/aeiou/build.rs b/runner/aeiou/build.rs
+index 8a4f50a3..aca4f90c 100644
+--- a/runner/aeiou/build.rs
++++ b/runner/aeiou/build.rs
+@@ -9,6 +9,7 @@ use std::path::Path;
+ 
+ fn main() {
+     ebpf();
++    cuobj_shim();
+     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../applications");
+     println!("cargo:rerun-if-changed={}", root.display());
+     assert!(root.is_dir(), "{}: the application records are built into the crate, and the checkout has none", root.display());
+@@ -58,3 +59,35 @@ fn ebpf() {
+     assert!(st.success(), "the capture's BPF object did not build (runner/capture-ebpf; it needs the nightly its rust-toolchain.toml names and bpf-linker on the PATH: ./dev.sh setup)");
+     std::fs::copy(target.join("bpfel-unknown-none/release/aeiou-capture"), out.join("aeiou-capture.bpf.o")).unwrap();
+ }
++
++/// Thin C shim that dynamically loads libcuobjclient.so at runtime via dlopen/dlsym.
++/// Built only when --features cuobj is enabled; has zero compile-time CUDA dependency.
++fn cuobj_shim() {
++    if std::env::var_os("CARGO_FEATURE_CUOBJ").is_none() {
++        return;
++    }
++    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc/cuobj_shim.c");
++    println!("cargo:rerun-if-changed={}", src.display());
++    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).to_path_buf();
++    let obj = out.join("cuobj_shim.o");
++    let lib = out.join("libaeiou_cuobj_shim.a");
++    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
++    let st = std::process::Command::new(&cc)
++        .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-c"])
++        .arg(&src)
++        .arg("-o")
++        .arg(&obj)
++        .status()
++        .expect("cc, for csrc/cuobj_shim.c");
++    assert!(st.success(), "compiling csrc/cuobj_shim.c with {cc} failed");
++    let st = std::process::Command::new("ar")
++        .args(["rcs"])
++        .arg(&lib)
++        .arg(&obj)
++        .status()
++        .expect("ar, for libaeiou_cuobj_shim.a");
++    assert!(st.success(), "archiving libaeiou_cuobj_shim.a failed");
++    println!("cargo:rustc-link-search=native={}", out.display());
++    println!("cargo:rustc-link-lib=static=aeiou_cuobj_shim");
++    println!("cargo:rustc-link-lib=dl");
++}
+diff --git a/runner/aeiou/csrc/cuobj_shim.c b/runner/aeiou/csrc/cuobj_shim.c
+new file mode 100644
+index 00000000..0a17c825
+--- /dev/null
++++ b/runner/aeiou/csrc/cuobj_shim.c
+@@ -0,0 +1,189 @@
++/*
++ * Thin dynamic-loading C shim for NVIDIA cuObjClient (libcuobjclient.so.1).
++ *
++ * Compiled ONLY when Cargo feature "cuobj" is enabled. Has zero compile-time
++ * CUDA, cuFile, or C++ standard library dependency: loads libcuobjclient.so at
++ * runtime via dlopen/dlsym using the exact Itanium C++ ABI symbols exported by
++ * libcuobjclient.so.1 (verified against multi_storage_client 1.7.0).
++ */
++
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Matches cuObjProto_enum::CUOBJ_PROTO_RDMA_DC_V1 */
++#define AEIOU_CUOBJ_PROTO_RDMA_DC_V1 0
++/* Matches cuObjOpType_enum::CUOBJ_OP_GET / CUOBJ_OP_PUT */
++#define AEIOU_CUOBJ_OP_GET 0
++#define AEIOU_CUOBJ_OP_PUT 1
++
++/* Generous opaque storage for cuObjClient and CUObjIOOps instances. */
++#define AEIOU_CUOBJ_CLIENT_STORAGE 4096
++#define AEIOU_CUOBJ_IO_OPS_STORAGE 256
++
++typedef void (*fn_ctor_t)(void *self, void *io_ops, int proto);
++typedef void (*fn_dtor_t)(void *self);
++typedef unsigned char (*fn_is_connected_t)(void *self);
++typedef int (*fn_get_desc_t)(void *self, void *buf, size_t size);
++typedef int (*fn_put_desc_t)(void *self, void *buf);
++typedef int (*fn_get_token_t)(void *self, void *buf, size_t offset, size_t size, int op, char **token_out);
++typedef int (*fn_put_token_t)(void *self, char *token);
++
++typedef struct aeiou_cuobj_client {
++    void *dl_handle;
++    int constructed;
++    fn_ctor_t ctor;
++    fn_dtor_t dtor;
++    fn_is_connected_t is_connected;
++    fn_get_desc_t get_desc;
++    fn_put_desc_t put_desc;
++    fn_get_token_t get_token;
++    fn_put_token_t put_token;
++    unsigned char io_ops[AEIOU_CUOBJ_IO_OPS_STORAGE] __attribute__((aligned(16)));
++    unsigned char obj[AEIOU_CUOBJ_CLIENT_STORAGE] __attribute__((aligned(64)));
++} aeiou_cuobj_client;
++
++static void set_err(char *err_buf, size_t err_cap, const char *msg) {
++    if (!err_buf || err_cap == 0) return;
++    snprintf(err_buf, err_cap, "%s", msg ? msg : "unknown error");
++}
++
++static void *resolve_sym(void *handle, const char *sym, char *err_buf, size_t err_cap) {
++    dlerror();
++    void *p = dlsym(handle, sym);
++    const char *e = dlerror();
++    if (!p || e) {
++        if (err_buf && err_cap > 0) {
++            snprintf(err_buf, err_cap, "libcuobjclient missing symbol %s: %s", sym, e ? e : "not found");
++        }
++        return NULL;
++    }
++    return p;
++}
++
++int aeiou_cuobj_open(const char *lib_path, aeiou_cuobj_client **out, char *err_buf, size_t err_cap) {
++    if (!out) {
++        set_err(err_buf, err_cap, "null output pointer");
++        return -EINVAL;
++    }
++    *out = NULL;
++
++    const char *candidates[4];
++    int ncand = 0;
++    if (lib_path && lib_path[0] != '\0') {
++        candidates[ncand++] = lib_path;
++    } else {
++        const char *env = getenv("AEIOU_CUOBJ_LIB");
++        if (env && env[0] != '\0') {
++            candidates[ncand++] = env;
++        }
++        candidates[ncand++] = "libcuobjclient.so.1";
++        candidates[ncand++] = "libcuobjclient.so";
++    }
++
++    void *handle = NULL;
++    const char *last_err = NULL;
++    for (int i = 0; i < ncand; i++) {
++        dlerror();
++        handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
++        if (handle) break;
++        last_err = dlerror();
++    }
++    if (!handle) {
++        if (err_buf && err_cap > 0) {
++            snprintf(
++                err_buf,
++                err_cap,
++                "failed to dlopen libcuobjclient.so (set AEIOU_CUOBJ_LIB or LD_LIBRARY_PATH; no silent TCP fallback): %s",
++                last_err ? last_err : "not found"
++            );
++        }
++        return -ENOENT;
++    }
++
++    aeiou_cuobj_client *c = (aeiou_cuobj_client *)calloc(1, sizeof(aeiou_cuobj_client));
++    if (!c) {
++        dlclose(handle);
++        set_err(err_buf, err_cap, "out of memory allocating cuobj client");
++        return -ENOMEM;
++    }
++    c->dl_handle = handle;
++
++    c->ctor = (fn_ctor_t)resolve_sym(handle, "_ZN11cuObjClientC1ER10CUObjIOOps15cuObjProto_enum", err_buf, err_cap);
++    if (!c->ctor) goto fail;
++    c->dtor = (fn_dtor_t)resolve_sym(handle, "_ZN11cuObjClientD1Ev", err_buf, err_cap);
++    if (!c->dtor) goto fail;
++    c->is_connected = (fn_is_connected_t)resolve_sym(handle, "_ZN11cuObjClient11isConnectedEv", err_buf, err_cap);
++    if (!c->is_connected) goto fail;
++    c->get_desc = (fn_get_desc_t)resolve_sym(handle, "_ZN11cuObjClient21cuMemObjGetDescriptorEPvm", err_buf, err_cap);
++    if (!c->get_desc) goto fail;
++    c->put_desc = (fn_put_desc_t)resolve_sym(handle, "_ZN11cuObjClient21cuMemObjPutDescriptorEPv", err_buf, err_cap);
++    if (!c->put_desc) goto fail;
++    c->get_token = (fn_get_token_t)resolve_sym(handle, "_ZN11cuObjClient20cuMemObjGetRDMATokenEPvmm16cuObjOpType_enumPPc", err_buf, err_cap);
++    if (!c->get_token) goto fail;
++    c->put_token = (fn_put_token_t)resolve_sym(handle, "_ZN11cuObjClient20cuMemObjPutRDMATokenEPc", err_buf, err_cap);
++    if (!c->put_token) goto fail;
++
++    c->ctor(c->obj, c->io_ops, AEIOU_CUOBJ_PROTO_RDMA_DC_V1);
++    c->constructed = 1;
++
++    if (!c->is_connected(c->obj)) {
++        set_err(err_buf, err_cap, "cuObjClient::isConnected() returned false (RDMA NIC / cufile.json not ready; no silent TCP fallback)");
++        c->dtor(c->obj);
++        c->constructed = 0;
++        goto fail;
++    }
++
++    *out = c;
++    return 0;
++
++fail:
++    dlclose(handle);
++    free(c);
++    return -EIO;
++}
++
++void aeiou_cuobj_close(aeiou_cuobj_client *c) {
++    if (!c) return;
++    if (c->constructed && c->dtor) {
++        c->dtor(c->obj);
++        c->constructed = 0;
++    }
++    if (c->dl_handle) {
++        dlclose(c->dl_handle);
++        c->dl_handle = NULL;
++    }
++    free(c);
++}
++
++int aeiou_cuobj_is_connected(aeiou_cuobj_client *c) {
++    if (!c || !c->constructed || !c->is_connected) return 0;
++    return c->is_connected(c->obj) ? 1 : 0;
++}
++
++int aeiou_cuobj_reg_buf(aeiou_cuobj_client *c, void *buf, size_t len) {
++    if (!c || !c->constructed || !c->get_desc || !buf || len == 0) return -EINVAL;
++    return c->get_desc(c->obj, buf, len);
++}
++
++int aeiou_cuobj_dereg_buf(aeiou_cuobj_client *c, void *buf) {
++    if (!c || !c->constructed || !c->put_desc || !buf) return -EINVAL;
++    return c->put_desc(c->obj, buf);
++}
++
++int aeiou_cuobj_get_token(aeiou_cuobj_client *c, void *buf, size_t offset, size_t len, int is_put, char **token_out) {
++    if (!c || !c->constructed || !c->get_token || !buf || !token_out) return -EINVAL;
++    *token_out = NULL;
++    int op = is_put ? AEIOU_CUOBJ_OP_PUT : AEIOU_CUOBJ_OP_GET;
++    return c->get_token(c->obj, buf, offset, len, op, token_out);
++}
++
++void aeiou_cuobj_put_token(aeiou_cuobj_client *c, char *token) {
++    if (!c || !c->constructed || !c->put_token || !token) return;
++    (void)c->put_token(c->obj, token);
++}
+diff --git a/runner/aeiou/src/backend.rs b/runner/aeiou/src/backend.rs
+index af3a4c48..91e9cd09 100644
+--- a/runner/aeiou/src/backend.rs
++++ b/runner/aeiou/src/backend.rs
+@@ -78,16 +78,21 @@ impl BackendKind {
+ pub const API_NAMES: &str = "sync, posix-aio, libaio, io_uring, mmap";
+ pub const CACHE_NAMES: &str = "per-open, direct";
+ pub const S3_NAMES: &str = "blocking, async";
++pub const S3_RUN_NAMES: &str = "blocking, async, rdma";
+ 
+ /// How the application's S3 client uses the store (`--s3`, `DESIGN_REVIEW.md` §3.65): the
+ /// API axis of the `s3` protocol. Either way the requests are made by `object_store` on the
+ /// engine's tokio runtime (`object.rs`); the value says how the actors wait for them.
++/// Rdma uses NVIDIA libcuobjclient.so (when built with --features cuobj) for data-plane
++/// GET/PUT with pre-registered host buffers and signed x-amz-rdma-token requests.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum S3Api {
+     /// A thread per actor, blocked on each request (boto3).
+     Blocking,
+     /// Event loops, many actors' requests in flight per thread (aiobotocore, the CRT).
+     Async,
++    /// S3/RDMA data-plane transport via libcuobjclient.so (--features cuobj).
++    Rdma,
+ }
+ 
+ impl S3Api {
+@@ -99,10 +104,20 @@ impl S3Api {
+         }
+     }
+ 
++    pub fn parse_run(s: &str) -> Option<S3Api> {
++        match s {
++            "blocking" => Some(S3Api::Blocking),
++            "async" => Some(S3Api::Async),
++            "rdma" => Some(S3Api::Rdma),
++            _ => None,
++        }
++    }
++
+     pub fn name(self) -> &'static str {
+         match self {
+             S3Api::Blocking => "blocking",
+             S3Api::Async => "async",
++            S3Api::Rdma => "rdma",
+         }
+     }
+ 
+diff --git a/runner/aeiou/src/cuobj.rs b/runner/aeiou/src/cuobj.rs
+new file mode 100644
+index 00000000..49965f1c
+--- /dev/null
++++ b/runner/aeiou/src/cuobj.rs
+@@ -0,0 +1,1029 @@
++//! Optional S3/RDMA transport via NVIDIA libcuobjclient.so (--features cuobj, --s3 rdma).
++//!
++//! Zero compile-time CUDA dependency: csrc/cuobj_shim.c dynamically loads libcuobjclient.so.1
++//! at runtime via dlopen/dlsym. Host buffers are allocated page-aligned (mmap), registered
++//! once with cuMemObjGetDescriptor, and reused across operations via RegisteredPool.
++//!
++//! Wire contract:
++//! - Before SigV4 signing, an RDMA token is minted via cuMemObjGetRDMAToken and placed in the
++//!   x-amz-rdma-token header (which is included in SignedHeaders).
++//! - Requests carry an empty HTTP body (x-amz-content-sha256: UNSIGNED-PAYLOAD,
++//!   Content-Length: 0).
++//! - Responses MUST carry a non-empty x-amz-rdma-reply header. Missing x-amz-rdma-reply or
++//!   unavailable libcuobjclient.so fails loudly with no silent TCP fallback.
++
++use std::collections::BTreeMap;
++use std::ffi::{CStr, CString, c_char, c_int, c_void};
++use std::io::{self, BufRead, BufReader, Read, Write};
++use std::net::TcpStream;
++use std::ptr;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use sha2::{Digest, Sha256};
++
++/// Maximum single RDMA memory registration size supported by cuObjClient (4 GiB - 1).
++pub const RDMA_MAX_MEMORY_REG_SIZE: usize = (1usize << 32) - 1;
++
++/// Default buffer-pool slab size (16 MiB) when not overridden.
++pub const DEFAULT_SLAB_BYTES: usize = 16 * 1024 * 1024;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RdmaOp {
++    Get,
++    Put,
++}
++
++/// Low-level RDMA memory registration and token provider.
++///
++/// Implemented by CuObjProvider (backed by libcuobjclient.so) in production and by mock
++/// providers in unit tests.
++pub trait RdmaProvider: Send + Sync {
++    fn is_connected(&self) -> bool;
++    fn register(&self, ptr: *mut u8, len: usize) -> io::Result<()>;
++    fn deregister(&self, ptr: *mut u8) -> io::Result<()>;
++    fn get_token(&self, ptr: *mut u8, offset: usize, len: usize, op: RdmaOp) -> io::Result<RdmaToken>;
++}
++
++/// An RDMA token leased from an RdmaProvider; released automatically on Drop.
++pub struct RdmaToken {
++    value: String,
++    release: Option<Box<dyn FnOnce() + Send>>,
++}
++
++impl RdmaToken {
++    pub fn new(value: String, release: Option<Box<dyn FnOnce() + Send>>) -> Self {
++        Self { value, release }
++    }
++
++    pub fn as_str(&self) -> &str {
++        &self.value
++    }
++}
++
++impl Drop for RdmaToken {
++    fn drop(&mut self) {
++        if let Some(f) = self.release.take() {
++            f();
++        }
++    }
++}
++
++#[repr(C)]
++struct AeiouCuobjClient {
++    _private: [u8; 0],
++}
++
++unsafe extern "C" {
++    fn aeiou_cuobj_open(
++        lib_path: *const c_char,
++        out: *mut *mut AeiouCuobjClient,
++        err_buf: *mut c_char,
++        err_cap: usize,
++    ) -> c_int;
++    fn aeiou_cuobj_close(c: *mut AeiouCuobjClient);
++    fn aeiou_cuobj_is_connected(c: *mut AeiouCuobjClient) -> c_int;
++    fn aeiou_cuobj_reg_buf(c: *mut AeiouCuobjClient, buf: *mut c_void, len: usize) -> c_int;
++    fn aeiou_cuobj_dereg_buf(c: *mut AeiouCuobjClient, buf: *mut c_void) -> c_int;
++    fn aeiou_cuobj_get_token(
++        c: *mut AeiouCuobjClient,
++        buf: *mut c_void,
++        offset: usize,
++        len: usize,
++        is_put: c_int,
++        token_out: *mut *mut c_char,
++    ) -> c_int;
++    fn aeiou_cuobj_put_token(c: *mut AeiouCuobjClient, token: *mut c_char);
++}
++
++/// Wrapper around a dynamically loaded libcuobjclient.so handle.
++struct RawCuObj(*mut AeiouCuobjClient);
++unsafe impl Send for RawCuObj {}
++unsafe impl Sync for RawCuObj {}
++
++impl Drop for RawCuObj {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            unsafe { aeiou_cuobj_close(self.0) };
++            self.0 = ptr::null_mut();
++        }
++    }
++}
++
++/// Production RdmaProvider backed by NVIDIA libcuobjclient.so via csrc/cuobj_shim.c.
++pub struct CuObjProvider {
++    raw: Arc<RawCuObj>,
++}
++
++impl CuObjProvider {
++    /// Load libcuobjclient.so (or lib_path when given) and verify isConnected().
++    /// Fails loudly with an actionable error; never falls back to TCP.
++    pub fn open(lib_path: Option<&str>) -> io::Result<Self> {
++        let c_path = match lib_path {
++            Some(p) => Some(CString::new(p).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "AEIOU_CUOBJ_LIB contains NUL byte"))?),
++            None => None,
++        };
++        let mut raw: *mut AeiouCuobjClient = ptr::null_mut();
++        let mut err = vec![0u8; 512];
++        let rc = unsafe {
++            aeiou_cuobj_open(
++                c_path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
++                &mut raw,
++                err.as_mut_ptr() as *mut c_char,
++                err.len(),
++            )
++        };
++        if rc != 0 || raw.is_null() {
++            let msg = unsafe { CStr::from_ptr(err.as_ptr() as *const c_char) }.to_string_lossy().into_owned();
++            return Err(io::Error::new(io::ErrorKind::Other, msg));
++        }
++        Ok(Self { raw: Arc::new(RawCuObj(raw)) })
++    }
++}
++
++impl RdmaProvider for CuObjProvider {
++    fn is_connected(&self) -> bool {
++        unsafe { aeiou_cuobj_is_connected(self.raw.0) != 0 }
++    }
++
++    fn register(&self, ptr: *mut u8, len: usize) -> io::Result<()> {
++        if len == 0 || len > RDMA_MAX_MEMORY_REG_SIZE {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!("RDMA registration size {len} outside 1..={RDMA_MAX_MEMORY_REG_SIZE}"),
++            ));
++        }
++        let rc = unsafe { aeiou_cuobj_reg_buf(self.raw.0, ptr as *mut c_void, len) };
++        if rc != 0 {
++            return Err(io::Error::new(
++                io::ErrorKind::Other,
++                format!("cuMemObjGetDescriptor({ptr:p}, {len}) failed with rc={rc}"),
++            ));
++        }
++        Ok(())
++    }
++
++    fn deregister(&self, ptr: *mut u8) -> io::Result<()> {
++        let rc = unsafe { aeiou_cuobj_dereg_buf(self.raw.0, ptr as *mut c_void) };
++        if rc != 0 {
++            return Err(io::Error::new(
++                io::ErrorKind::Other,
++                format!("cuMemObjPutDescriptor({ptr:p}) failed with rc={rc}"),
++            ));
++        }
++        Ok(())
++    }
++
++    fn get_token(&self, ptr: *mut u8, offset: usize, len: usize, op: RdmaOp) -> io::Result<RdmaToken> {
++        let mut tok_ptr: *mut c_char = ptr::null_mut();
++        let is_put = matches!(op, RdmaOp::Put) as c_int;
++        let rc = unsafe { aeiou_cuobj_get_token(self.raw.0, ptr as *mut c_void, offset, len, is_put, &mut tok_ptr) };
++        if rc != 0 || tok_ptr.is_null() {
++            return Err(io::Error::new(
++                io::ErrorKind::Other,
++                format!("cuMemObjGetRDMAToken(op={op:?}, len={len}) failed with rc={rc} (no silent TCP fallback)"),
++            ));
++        }
++        let value = unsafe { CStr::from_ptr(tok_ptr) }.to_string_lossy().into_owned();
++        let raw = Arc::clone(&self.raw);
++        let addr = tok_ptr as usize;
++        Ok(RdmaToken::new(
++            value,
++            Some(Box::new(move || unsafe {
++                aeiou_cuobj_put_token(raw.0, addr as *mut c_char);
++            })),
++        ))
++    }
++}
++
++/// One page-aligned mmapped and RDMA-registered host memory slab.
++struct Slab {
++    ptr: *mut u8,
++    len: usize,
++}
++unsafe impl Send for Slab {}
++
++/// Pool of pre-registered host memory slabs. Buffers are registered once with the
++/// RdmaProvider and reused across S3/RDMA GET and PUT calls.
++pub struct RegisteredPool {
++    provider: Arc<dyn RdmaProvider>,
++    slabs: Mutex<Vec<Slab>>,
++    min_slab: usize,
++    registrations: AtomicU64,
++    reuses: AtomicU64,
++}
++
++impl RegisteredPool {
++    pub fn new(provider: Arc<dyn RdmaProvider>, min_slab: usize) -> Self {
++        Self {
++            provider,
++            slabs: Mutex::new(Vec::new()),
++            min_slab: min_slab.max(4096),
++            registrations: AtomicU64::new(0),
++            reuses: AtomicU64::new(0),
++        }
++    }
++
++    pub fn registrations(&self) -> u64 {
++        self.registrations.load(Ordering::Relaxed)
++    }
++
++    pub fn reuses(&self) -> u64 {
++        self.reuses.load(Ordering::Relaxed)
++    }
++
++    /// Acquire a pre-registered buffer of at least need bytes.
++    pub fn acquire(self: &Arc<Self>, need: usize) -> io::Result<RegisteredBuf> {
++        let want = need.max(self.min_slab);
++        if want > RDMA_MAX_MEMORY_REG_SIZE {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!("RDMA transfer of {want} bytes exceeds RDMA_MAX_MEMORY_REG_SIZE ({RDMA_MAX_MEMORY_REG_SIZE})"),
++            ));
++        }
++        {
++            let mut free = self.slabs.lock().unwrap();
++            if let Some(pos) = free.iter().position(|s| s.len >= want) {
++                let slab = free.swap_remove(pos);
++                self.reuses.fetch_add(1, Ordering::Relaxed);
++                return Ok(RegisteredBuf { pool: Arc::clone(self), slab: Some(slab) });
++            }
++        }
++        // Page-align up to 4 KiB.
++        let alloc_len = (want + 4095) & !4095;
++        let ptr = unsafe {
++            libc::mmap(
++                ptr::null_mut(),
++                alloc_len,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if ptr == libc::MAP_FAILED {
++            return Err(io::Error::last_os_error());
++        }
++        let ptr = ptr as *mut u8;
++        crate::run::prefault(ptr, alloc_len);
++        if let Err(e) = self.provider.register(ptr, alloc_len) {
++            unsafe { libc::munmap(ptr as *mut c_void, alloc_len) };
++            return Err(e);
++        }
++        self.registrations.fetch_add(1, Ordering::Relaxed);
++        Ok(RegisteredBuf { pool: Arc::clone(self), slab: Some(Slab { ptr, len: alloc_len }) })
++    }
++}
++
++impl Drop for RegisteredPool {
++    fn drop(&mut self) {
++        let slabs = self.slabs.get_mut().unwrap();
++        for s in slabs.drain(..) {
++            let _ = self.provider.deregister(s.ptr);
++            unsafe { libc::munmap(s.ptr as *mut c_void, s.len) };
++        }
++    }
++}
++
++/// RAII lease on a registered host buffer; returned to its RegisteredPool on Drop.
++pub struct RegisteredBuf {
++    pool: Arc<RegisteredPool>,
++    slab: Option<Slab>,
++}
++
++impl RegisteredBuf {
++    pub fn as_ptr(&self) -> *mut u8 {
++        self.slab.as_ref().unwrap().ptr
++    }
++
++    pub fn len(&self) -> usize {
++        self.slab.as_ref().unwrap().len
++    }
++
++    pub fn as_slice(&self) -> &[u8] {
++        let s = self.slab.as_ref().unwrap();
++        unsafe { std::slice::from_raw_parts(s.ptr, s.len) }
++    }
++
++    pub fn as_mut_slice(&mut self) -> &mut [u8] {
++        let s = self.slab.as_ref().unwrap();
++        unsafe { std::slice::from_raw_parts_mut(s.ptr, s.len) }
++    }
++}
++
++impl Drop for RegisteredBuf {
++    fn drop(&mut self) {
++        if let Some(slab) = self.slab.take() {
++            self.pool.slabs.lock().unwrap().push(slab);
++        }
++    }
++}
++
++/// S3 endpoint + credentials configuration for S3/RDMA requests.
++#[derive(Debug, Clone)]
++pub struct S3RdmaConfig {
++    pub scheme: String,
++    pub host: String,
++    pub port: u16,
++    pub bucket: String,
++    pub region: String,
++    pub access_key: String,
++    pub secret_key: String,
++    pub session_token: Option<String>,
++}
++
++impl S3RdmaConfig {
++    pub fn from_env(bucket: &str) -> io::Result<Self> {
++        let endpoint = std::env::var("S3_RDMA_ENDPOINT")
++            .ok()
++            .filter(|s| !s.is_empty())
++            .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok().filter(|s| !s.is_empty()))
++            .ok_or_else(|| {
++                io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    "S3/RDMA requires S3_RDMA_ENDPOINT or AWS_ENDPOINT_URL",
++                )
++            })?;
++        let access_key = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default();
++        let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
++        if access_key.is_empty() || secret_key.is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "S3/RDMA requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY",
++            ));
++        }
++        let region = std::env::var("AWS_REGION")
++            .ok()
++            .filter(|s| !s.is_empty())
++            .unwrap_or_else(|| "us-east-1".to_string());
++        let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
++        Self::parse(&endpoint, bucket, &region, &access_key, &secret_key, session_token)
++    }
++
++    pub fn parse(
++        endpoint: &str,
++        bucket: &str,
++        region: &str,
++        access_key: &str,
++        secret_key: &str,
++        session_token: Option<String>,
++    ) -> io::Result<Self> {
++        let (scheme, rest) = if let Some(r) = endpoint.strip_prefix("http://") {
++            ("http", r)
++        } else if let Some(r) = endpoint.strip_prefix("https://") {
++            ("https", r)
++        } else {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!("unsupported S3/RDMA endpoint scheme in {endpoint} (expected http:// or https://)"),
++            ));
++        };
++        let authority = rest.split('/').next().unwrap_or("");
++        if authority.is_empty() {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("empty host in {endpoint}")));
++        }
++        let default_port = if scheme == "https" { 443 } else { 80 };
++        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
++            let port = p.parse::<u16>().map_err(|_| {
++                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in {endpoint}"))
++            })?;
++            (h.to_string(), port)
++        } else {
++            (authority.to_string(), default_port)
++        };
++        Ok(Self {
++            scheme: scheme.to_string(),
++            host,
++            port,
++            bucket: bucket.to_string(),
++            region: region.to_string(),
++            access_key: access_key.to_string(),
++            secret_key: secret_key.to_string(),
++            session_token,
++        })
++    }
++
++    pub fn host_header(&self) -> String {
++        let is_default = (self.scheme == "http" && self.port == 80) || (self.scheme == "https" && self.port == 443);
++        if is_default {
++            self.host.clone()
++        } else {
++            format!("{}:{}", self.host, self.port)
++        }
++    }
++}
++
++fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
++    let mut k = [0u8; 64];
++    if key.len() > 64 {
++        let digest = Sha256::digest(key);
++        k[..32].copy_from_slice(&digest);
++    } else {
++        k[..key.len()].copy_from_slice(key);
++    }
++    let mut ipad = [0x36u8; 64];
++    let mut opad = [0x5cu8; 64];
++    for i in 0..64 {
++        ipad[i] ^= k[i];
++        opad[i] ^= k[i];
++    }
++    let mut inner = Sha256::new();
++    inner.update(ipad);
++    inner.update(data);
++    let inner_hash = inner.finalize();
++
++    let mut outer = Sha256::new();
++    outer.update(opad);
++    outer.update(inner_hash);
++    let out = outer.finalize();
++    let mut res = [0u8; 32];
++    res.copy_from_slice(&out);
++    res
++}
++
++fn hex_lower(bytes: &[u8]) -> String {
++    const HEX: &[u8; 16] = b"0123456789abcdef";
++    let mut s = String::with_capacity(bytes.len() * 2);
++    for &b in bytes {
++        s.push(HEX[(b >> 4) as usize] as char);
++        s.push(HEX[(b & 0x0f) as usize] as char);
++    }
++    s
++}
++
++/// Format UTC timestamp (YYYYMMDDTHHMMSSZ, YYYYMMDD) from Unix epoch seconds (Howard Hinnant's
++/// civil-from-days algorithm, zero external date crates).
++pub fn format_amz_date(unix_secs: u64) -> (String, String) {
++    let days = (unix_secs / 86_400) as i64;
++    let sod = unix_secs % 86_400;
++    let hour = sod / 3600;
++    let min = (sod % 3600) / 60;
++    let sec = sod % 60;
++
++    let z = days + 719_468;
++    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
++    let doe = (z - era * 146_097) as u64;
++    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++    let y = (yoe as i64) + era * 400;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let d = doy - (153 * mp + 2) / 5 + 1;
++    let m = if mp < 10 { mp + 3 } else { mp - 9 };
++    let year = if m <= 2 { y + 1 } else { y };
++
++    let datestamp = format!("{year:04}{m:02}{d:02}");
++    let amz_date = format!("{datestamp}T{hour:02}{min:02}{sec:02}Z");
++    (amz_date, datestamp)
++}
++
++/// URI-encode an S3 path preserving /.
++fn uri_encode_path(path: &str) -> String {
++    let mut out = String::with_capacity(path.len());
++    for b in path.bytes() {
++        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
++        if safe {
++            out.push(b as char);
++        } else {
++            out.push_str(&format!("%{b:02X}"));
++        }
++    }
++    out
++}
++
++/// Signed HTTP/1.1 request ready to write to a socket.
++#[derive(Debug, Clone)]
++pub struct SignedRequest {
++    pub authorization: String,
++    pub signed_headers: String,
++    pub canonical_path: String,
++    pub headers: BTreeMap<String, String>,
++    pub raw_http: Vec<u8>,
++}
++
++/// Build and AWS SigV4-sign an S3/RDMA HTTP/1.1 request carrying x-amz-rdma-token.
++pub fn sign_sigv4(
++    cfg: &S3RdmaConfig,
++    method: &str,
++    key: &str,
++    rdma_token: &str,
++    extra_headers: &[(&str, String)],
++    unix_secs: u64,
++) -> SignedRequest {
++    let (amz_date, datestamp) = format_amz_date(unix_secs);
++    let clean_key = key.trim_start_matches('/');
++    let raw_path = format!("/{}/{}", cfg.bucket, clean_key);
++    let canonical_path = uri_encode_path(&raw_path);
++
++    let mut headers = BTreeMap::new();
++    headers.insert("host".to_string(), cfg.host_header());
++    headers.insert("x-amz-content-sha256".to_string(), "UNSIGNED-PAYLOAD".to_string());
++    headers.insert("x-amz-date".to_string(), amz_date.clone());
++    headers.insert("x-amz-rdma-token".to_string(), rdma_token.to_string());
++    if let Some(tok) = &cfg.session_token {
++        headers.insert("x-amz-security-token".to_string(), tok.clone());
++    }
++    for (k, v) in extra_headers {
++        headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
++    }
++
++    let mut canonical_headers = String::new();
++    let mut signed_list = Vec::with_capacity(headers.len());
++    for (k, v) in &headers {
++        canonical_headers.push_str(k);
++        canonical_headers.push(':');
++        canonical_headers.push_str(v);
++        canonical_headers.push('\n');
++        signed_list.push(k.as_str());
++    }
++    let signed_headers = signed_list.join(";");
++
++    let canonical_request = format!(
++        "{method}\n{canonical_path}\n\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
++    );
++    let canonical_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
++    let scope = format!("{datestamp}/{}/s3/aws4_request", cfg.region);
++    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
++
++    let k_date = hmac_sha256(format!("AWS4{}", cfg.secret_key).as_bytes(), datestamp.as_bytes());
++    let k_region = hmac_sha256(&k_date, cfg.region.as_bytes());
++    let k_service = hmac_sha256(&k_region, b"s3");
++    let k_signing = hmac_sha256(&k_service, b"aws4_request");
++    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
++
++    let authorization = format!(
++        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
++        cfg.access_key
++    );
++
++    let mut raw = format!("{method} {canonical_path} HTTP/1.1\r\n");
++    for (k, v) in &headers {
++        raw.push_str(&format!("{k}: {v}\r\n"));
++    }
++    raw.push_str(&format!("authorization: {authorization}\r\n"));
++    raw.push_str("content-length: 0\r\n");
++    raw.push_str("connection: close\r\n\r\n");
++
++    SignedRequest {
++        authorization,
++        signed_headers,
++        canonical_path,
++        headers,
++        raw_http: raw.into_bytes(),
++    }
++}
++
++struct HttpResponse {
++    status: u16,
++    headers: BTreeMap<String, String>,
++}
++
++fn read_http_response<R: Read>(stream: R) -> io::Result<HttpResponse> {
++    let mut reader = BufReader::new(stream);
++    let mut status_line = String::new();
++    let n = reader.read_line(&mut status_line)?;
++    if n == 0 {
++        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty HTTP response from S3/RDMA server"));
++    }
++    let status = status_line
++        .split_whitespace()
++        .nth(1)
++        .and_then(|s| s.parse::<u16>().ok())
++        .ok_or_else(|| {
++            io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!("malformed HTTP status line from S3/RDMA server: {}", status_line.trim()),
++            )
++        })?;
++
++    let mut headers = BTreeMap::new();
++    loop {
++        let mut line = String::new();
++        let n = reader.read_line(&mut line)?;
++        if n == 0 || line == "\r\n" || line == "\n" {
++            break;
++        }
++        if let Some((k, v)) = line.split_once(':') {
++            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
++        }
++    }
++    Ok(HttpResponse { status, headers })
++}
++
++fn send_http(cfg: &S3RdmaConfig, raw: &[u8]) -> io::Result<HttpResponse> {
++    let addr = format!("{}:{}", cfg.host, cfg.port);
++    let mut tcp = TcpStream::connect(&addr)?;
++    tcp.set_nodelay(true)?;
++    tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
++    tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
++
++    if cfg.scheme == "http" {
++        tcp.write_all(raw)?;
++        tcp.flush()?;
++        read_http_response(tcp)
++    } else {
++        let mut roots = rustls::RootCertStore::empty();
++        if let Ok(pem) = std::fs::read("/etc/ssl/certs/ca-certificates.crt") {
++            let mut cur = io::Cursor::new(pem);
++            let mut in_cert = false;
++            let mut b64 = String::new();
++            let mut line = String::new();
++            while cur.read_line(&mut line).unwrap_or(0) > 0 {
++                let t = line.trim();
++                if t == "-----BEGIN CERTIFICATE-----" {
++                    in_cert = true;
++                    b64.clear();
++                } else if t == "-----END CERTIFICATE-----" && in_cert {
++                    in_cert = false;
++                    if let Ok(der) = decode_base64(&b64) {
++                        let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
++                    }
++                } else if in_cert {
++                    b64.push_str(t);
++                }
++                line.clear();
++            }
++        }
++        let tls_cfg = Arc::new(
++            rustls::ClientConfig::builder()
++                .with_root_certificates(roots)
++                .with_no_client_auth(),
++        );
++        let server_name = rustls::pki_types::ServerName::try_from(cfg.host.clone())
++            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host {}: {e}", cfg.host)))?;
++        let conn = rustls::ClientConnection::new(tls_cfg, server_name)
++            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS init failed: {e}")))?;
++        let mut tls = rustls::StreamOwned::new(conn, tcp);
++        tls.write_all(raw)?;
++        tls.flush()?;
++        read_http_response(tls)
++    }
++}
++
++fn decode_base64(s: &str) -> Result<Vec<u8>, ()> {
++    let mut out = Vec::with_capacity(s.len() * 3 / 4);
++    let mut buf = 0u32;
++    let mut bits = 0u8;
++    for b in s.bytes() {
++        let v = match b {
++            b'A'..=b'Z' => b - b'A',
++            b'a'..=b'z' => b - b'a' + 26,
++            b'0'..=b'9' => b - b'0' + 52,
++            b'+' => 62,
++            b'/' => 63,
++            b'=' | b'\r' | b'\n' | b' ' => continue,
++            _ => return Err(()),
++        };
++        buf = (buf << 6) | (v as u32);
++        bits += 6;
++        if bits >= 8 {
++            bits -= 8;
++            out.push(((buf >> bits) & 0xff) as u8);
++        }
++    }
++    Ok(out)
++}
++
++fn now_unix_secs() -> u64 {
++    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
++}
++
++/// High-level S3/RDMA data-plane transport for GET and PUT.
++pub struct RdmaTransport {
++    cfg: S3RdmaConfig,
++    provider: Arc<dyn RdmaProvider>,
++    pool: Arc<RegisteredPool>,
++}
++
++impl RdmaTransport {
++    /// Construct from environment (S3_RDMA_ENDPOINT / AWS_ENDPOINT_URL, AWS creds,
++    /// AEIOU_CUOBJ_LIB) using libcuobjclient.so. Fails loudly if unavailable.
++    pub fn from_env(bucket: &str) -> io::Result<Self> {
++        let cfg = S3RdmaConfig::from_env(bucket)?;
++        let provider: Arc<dyn RdmaProvider> = Arc::new(CuObjProvider::open(None)?);
++        if !provider.is_connected() {
++            return Err(io::Error::new(
++                io::ErrorKind::NotConnected,
++                "cuObjClient is not connected (no silent TCP fallback)",
++            ));
++        }
++        let slab = (crate::object::part_size() as usize).max(DEFAULT_SLAB_BYTES).min(RDMA_MAX_MEMORY_REG_SIZE);
++        let pool = Arc::new(RegisteredPool::new(Arc::clone(&provider), slab));
++        Ok(Self { cfg, provider, pool })
++    }
++
++    /// Construct with an explicit config and provider (used by unit tests and custom harnesses).
++    pub fn with_provider(cfg: S3RdmaConfig, provider: Arc<dyn RdmaProvider>, min_slab: usize) -> io::Result<Self> {
++        if !provider.is_connected() {
++            return Err(io::Error::new(
++                io::ErrorKind::NotConnected,
++                "RDMA provider is not connected (no silent TCP fallback)",
++            ));
++        }
++        let pool = Arc::new(RegisteredPool::new(Arc::clone(&provider), min_slab));
++        Ok(Self { cfg, provider, pool })
++    }
++
++    pub fn pool(&self) -> &Arc<RegisteredPool> {
++        &self.pool
++    }
++
++    /// Ranged S3/RDMA GET into dst.
++    ///
++    /// Fails loudly with InvalidData if the server omits x-amz-rdma-reply (no silent TCP fallback).
++    pub fn get(&self, key: &str, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
++        if dst.is_empty() {
++            return Ok(0);
++        }
++        let reg = self.pool.acquire(dst.len())?;
++        let token = self.provider.get_token(reg.as_ptr(), 0, dst.len(), RdmaOp::Get)?;
++        let end = offset.saturating_add(dst.len() as u64 - 1);
++        let extra = [("range", format!("bytes={offset}-{end}"))];
++        let signed = sign_sigv4(&self.cfg, "GET", key, token.as_str(), &extra, now_unix_secs());
++        let resp = send_http(&self.cfg, &signed.raw_http)?;
++        drop(token);
++
++        match resp.status {
++            404 => return Err(io::Error::from_raw_os_error(libc::ENOENT)),
++            416 => return Ok(0),
++            200 | 206 => {}
++            code => {
++                return Err(io::Error::new(
++                    io::ErrorKind::Other,
++                    format!("S3/RDMA GET {key} failed with HTTP {code}"),
++                ));
++            }
++        }
++
++        let _reply = resp.headers.get("x-amz-rdma-reply").filter(|s| !s.is_empty()).ok_or_else(|| {
++            io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!(
++                    "S3/RDMA GET {key}: HTTP {} response missing x-amz-rdma-reply header (no silent TCP fallback)",
++                    resp.status
++                ),
++            )
++        })?;
++        let got = resp
++            .headers
++            .get("content-length")
++            .and_then(|s| s.parse::<usize>().ok())
++            .filter(|&n| n > 0)
++            .unwrap_or(dst.len())
++            .min(dst.len());
++        dst[..got].copy_from_slice(&reg.as_slice()[..got]);
++        Ok(got)
++    }
++
++    /// Direct S3/RDMA PUT of data to key.
++    ///
++    /// Fails loudly with InvalidData if the server omits x-amz-rdma-reply (no silent TCP fallback).
++    pub fn put(&self, key: &str, data: &[u8]) -> io::Result<()> {
++        let mut reg = self.pool.acquire(data.len().max(1))?;
++        if !data.is_empty() {
++            reg.as_mut_slice()[..data.len()].copy_from_slice(data);
++        }
++        let token = self.provider.get_token(reg.as_ptr(), 0, data.len(), RdmaOp::Put)?;
++        let extra = [("x-amz-rdma-content-length", data.len().to_string())];
++        let signed = sign_sigv4(&self.cfg, "PUT", key, token.as_str(), &extra, now_unix_secs());
++        let resp = send_http(&self.cfg, &signed.raw_http)?;
++        drop(token);
++
++        match resp.status {
++            200 | 204 => {}
++            code => {
++                return Err(io::Error::new(
++                    io::ErrorKind::Other,
++                    format!("S3/RDMA PUT {key} failed with HTTP {code}"),
++                ));
++            }
++        }
++
++        if resp.headers.get("x-amz-rdma-reply").filter(|s| !s.is_empty()).is_none() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!(
++                    "S3/RDMA PUT {key}: HTTP {} response missing x-amz-rdma-reply header (no silent TCP fallback)",
++                    resp.status
++                ),
++            ));
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::HashMap;
++    use std::net::TcpListener;
++    use std::sync::atomic::AtomicUsize;
++
++    struct MockRdmaProvider {
++        connected: bool,
++        registered: Mutex<HashMap<usize, usize>>,
++        dereg_count: AtomicUsize,
++        tokens_minted: AtomicUsize,
++        tokens_released: Arc<AtomicUsize>,
++        get_fill: Mutex<Option<Vec<u8>>>,
++    }
++
++    impl MockRdmaProvider {
++        fn new(connected: bool) -> Self {
++            Self {
++                connected,
++                registered: Mutex::new(HashMap::new()),
++                dereg_count: AtomicUsize::new(0),
++                tokens_minted: AtomicUsize::new(0),
++                tokens_released: Arc::new(AtomicUsize::new(0)),
++                get_fill: Mutex::new(None),
++            }
++        }
++    }
++
++    impl RdmaProvider for MockRdmaProvider {
++        fn is_connected(&self) -> bool {
++            self.connected
++        }
++
++        fn register(&self, ptr: *mut u8, len: usize) -> io::Result<()> {
++            self.registered.lock().unwrap().insert(ptr as usize, len);
++            Ok(())
++        }
++
++        fn deregister(&self, ptr: *mut u8) -> io::Result<()> {
++            assert!(self.registered.lock().unwrap().remove(&(ptr as usize)).is_some());
++            self.dereg_count.fetch_add(1, Ordering::Relaxed);
++            Ok(())
++        }
++
++        fn get_token(&self, ptr: *mut u8, offset: usize, len: usize, op: RdmaOp) -> io::Result<RdmaToken> {
++            assert!(self.registered.lock().unwrap().contains_key(&(ptr as usize)));
++            if op == RdmaOp::Get {
++                if let Some(fill) = self.get_fill.lock().unwrap().as_ref() {
++                    let n = fill.len().min(len);
++                    unsafe {
++                        ptr::copy_nonoverlapping(fill.as_ptr(), ptr.add(offset), n);
++                    }
++                }
++            }
++            let id = self.tokens_minted.fetch_add(1, Ordering::Relaxed) + 1;
++            let rel = Arc::clone(&self.tokens_released);
++            Ok(RdmaToken::new(
++                format!("rdma-tok-{op:?}-{id}-{len}"),
++                Some(Box::new(move || {
++                    rel.fetch_add(1, Ordering::Relaxed);
++                })),
++            ))
++        }
++    }
++
++    #[test]
++    fn sigv4_signs_rdma_token_and_unsigned_payload() {
++        let cfg = S3RdmaConfig::parse(
++            "http://127.0.0.1:9000",
++            "kv-bucket",
++            "us-east-1",
++            "AKIAEXAMPLE",
++            "SECRETKEYEXAMPLE",
++            None,
++        )
++        .unwrap();
++        let req = sign_sigv4(&cfg, "PUT", "prefix/chunk-0.data", "tok-abc-123", &[], 1_766_260_800);
++        assert!(req.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"));
++        assert!(req.signed_headers.contains("x-amz-rdma-token"));
++        assert!(req.signed_headers.contains("x-amz-content-sha256"));
++        assert_eq!(req.headers.get("x-amz-rdma-token").map(String::as_str), Some("tok-abc-123"));
++        assert_eq!(req.headers.get("x-amz-content-sha256").map(String::as_str), Some("UNSIGNED-PAYLOAD"));
++        assert_eq!(req.canonical_path, "/kv-bucket/prefix/chunk-0.data");
++
++        let req2 = sign_sigv4(&cfg, "PUT", "prefix/chunk-0.data", "tok-xyz-999", &[], 1_766_260_800);
++        assert_ne!(req.authorization, req2.authorization);
++    }
++
++    #[test]
++    fn missing_cuobj_library_fails_loudly_without_tcp_fallback() {
++        let err = CuObjProvider::open(Some("/nonexistent/libcuobjclient_missing.so")).err().expect("must fail");
++        let msg = err.to_string();
++        assert!(msg.contains("dlopen"), "unexpected error: {msg}");
++        assert!(msg.contains("no silent TCP fallback"), "unexpected error: {msg}");
++    }
++
++    #[test]
++    fn registered_pool_reuses_slabs_and_deregisters_on_drop() {
++        let prov = Arc::new(MockRdmaProvider::new(true));
++        let pool = Arc::new(RegisteredPool::new(prov.clone(), 4096));
++        {
++            let b1 = pool.acquire(1024).unwrap();
++            assert_eq!(pool.registrations(), 1);
++            assert_eq!(pool.reuses(), 0);
++            assert!(b1.len() >= 4096);
++        }
++        {
++            let _b2 = pool.acquire(2048).unwrap();
++            assert_eq!(pool.registrations(), 1);
++            assert_eq!(pool.reuses(), 1);
++        }
++        drop(pool);
++        assert_eq!(prov.dereg_count.load(Ordering::Relaxed), 1);
++    }
++
++    fn spawn_mock_server(reply_header: Option<&'static str>) -> (u16, std::thread::JoinHandle<Vec<(String, BTreeMap<String, String>)>>) {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let handle = std::thread::spawn(move || {
++            let mut seen = Vec::new();
++            for _ in 0..2 {
++                let (mut stream, _) = listener.accept().unwrap();
++                let mut reader = BufReader::new(stream.try_clone().unwrap());
++                let mut req_line = String::new();
++                reader.read_line(&mut req_line).unwrap();
++                let mut hdrs = BTreeMap::new();
++                loop {
++                    let mut line = String::new();
++                    let n = reader.read_line(&mut line).unwrap();
++                    if n == 0 || line == "\r\n" || line == "\n" {
++                        break;
++                    }
++                    if let Some((k, v)) = line.split_once(':') {
++                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
++                    }
++                }
++                seen.push((req_line.trim().to_string(), hdrs));
++                let mut resp = String::from("HTTP/1.1 200 OK\r\n");
++                if let Some(rh) = reply_header {
++                    resp.push_str(&format!("x-amz-rdma-reply: {rh}\r\n"));
++                }
++                resp.push_str("content-length: 0\r\nconnection: close\r\n\r\n");
++                stream.write_all(resp.as_bytes()).unwrap();
++                stream.flush().unwrap();
++            }
++            seen
++        });
++        (port, handle)
++    }
++
++    #[test]
++    fn rdma_put_and_get_verify_headers_reply_and_buffer_reuse() {
++        let (port, srv) = spawn_mock_server(Some("ok-rdma-reply"));
++        let prov = Arc::new(MockRdmaProvider::new(true));
++        *prov.get_fill.lock().unwrap() = Some(b"hello-kv-rdma".to_vec());
++        let cfg = S3RdmaConfig::parse(
++            &format!("http://127.0.0.1:{port}"),
++            "kv",
++            "us-east-1",
++            "AKIA",
++            "SECRET",
++            None,
++        )
++        .unwrap();
++        let tx = RdmaTransport::with_provider(cfg, prov.clone(), 4096).unwrap();
++
++        tx.put("blocks/b0.data", b"hello-kv-rdma").unwrap();
++        let mut got = vec![0u8; 13];
++        let n = tx.get("blocks/b0.data", 0, &mut got).unwrap();
++        assert_eq!(n, 13);
++        assert_eq!(&got, b"hello-kv-rdma");
++
++        assert_eq!(tx.pool().registrations(), 1);
++        assert_eq!(tx.pool().reuses(), 1);
++        assert_eq!(prov.tokens_minted.load(Ordering::Relaxed), 2);
++        assert_eq!(prov.tokens_released.load(Ordering::Relaxed), 2);
++
++        let seen = srv.join().unwrap();
++        assert_eq!(seen.len(), 2);
++        assert!(seen[0].0.starts_with("PUT /kv/blocks/b0.data "));
++        assert!(seen[0].1.get("x-amz-rdma-token").unwrap().starts_with("rdma-tok-Put-"));
++        assert!(seen[0].1.get("authorization").unwrap().contains("x-amz-rdma-token"));
++        assert!(seen[1].0.starts_with("GET /kv/blocks/b0.data "));
++        assert!(seen[1].1.get("x-amz-rdma-token").unwrap().starts_with("rdma-tok-Get-"));
++        assert_eq!(seen[1].1.get("range").map(String::as_str), Some("bytes=0-12"));
++    }
++
++    #[test]
++    fn missing_rdma_reply_header_fails_loudly_no_tcp_fallback() {
++        let (port, srv) = spawn_mock_server(None);
++        let prov = Arc::new(MockRdmaProvider::new(true));
++        let cfg = S3RdmaConfig::parse(
++            &format!("http://127.0.0.1:{port}"),
++            "kv",
++            "us-east-1",
++            "AKIA",
++            "SECRET",
++            None,
++        )
++        .unwrap();
++        let tx = RdmaTransport::with_provider(cfg, prov, 4096).unwrap();
++
++        let err_put = tx.put("blocks/b1.data", b"abc").unwrap_err();
++        assert!(err_put.to_string().contains("missing x-amz-rdma-reply"));
++        assert!(err_put.to_string().contains("no silent TCP fallback"));
++
++        let mut buf = [0u8; 8];
++        let err_get = tx.get("blocks/b1.data", 0, &mut buf).unwrap_err();
++        assert!(err_get.to_string().contains("missing x-amz-rdma-reply"));
++        assert!(err_get.to_string().contains("no silent TCP fallback"));
++
++        let _ = srv.join().unwrap();
++    }
++}
+diff --git a/runner/aeiou/src/endpoint.rs b/runner/aeiou/src/endpoint.rs
+index 77ab30ce..b727449d 100644
+--- a/runner/aeiou/src/endpoint.rs
++++ b/runner/aeiou/src/endpoint.rs
+@@ -247,6 +247,16 @@ impl Endpoints {
+     }
+ 
+     /// Some name is placed in an object store.
++    #[cfg(feature = "cuobj")]
++    pub fn init_rdma(&self) -> Result<()> {
++        for p in &self.placed {
++            if let Some(store) = &p.store {
++                store.init_rdma()?;
++            }
++        }
++        Ok(())
++    }
++
+     pub fn any_object(&self) -> bool {
+         self.placed.iter().any(|p| p.store.is_some())
+     }
+diff --git a/runner/aeiou/src/lib.rs b/runner/aeiou/src/lib.rs
+index 7acaa7d6..8467884e 100644
+--- a/runner/aeiou/src/lib.rs
++++ b/runner/aeiou/src/lib.rs
+@@ -39,6 +39,8 @@ pub mod compare;
+ pub mod cold;
+ pub mod coord;
+ pub mod counters;
++#[cfg(feature = "cuobj")]
++pub mod cuobj;
+ pub mod datagen;
+ pub mod emit;
+ pub mod endpoint;
+diff --git a/runner/aeiou/src/main.rs b/runner/aeiou/src/main.rs
+index 07ef81c7..04a0c962 100644
+--- a/runner/aeiou/src/main.rs
++++ b/runner/aeiou/src/main.rs
+@@ -1703,7 +1703,7 @@ fn run_backend(a: &RunOptions, declared: BackendKind) -> Result<BackendKind> {
+ fn run_s3(a: &RunOptions, declared: S3Api) -> Result<S3Api> {
+     match &a.s3 {
+         None => Ok(declared),
+-        Some(n) => S3Api::parse(n).ok_or_else(|| usage::err(format!("--s3 {n}: not one of {}", aeiou::backend::S3_NAMES))),
++        Some(n) => S3Api::parse_run(n).ok_or_else(|| usage::err(format!("--s3 {n}: not one of {}", aeiou::backend::S3_RUN_NAMES))),
+     }
+ }
+ 
+@@ -1792,6 +1792,19 @@ fn run_checked(a: &mut RunOptions, layers: &mut Layers, doc: &mut aeiou::report:
+     }
+     let declared_s3 = aeiou::backend::declared_s3(&loaded.ast)?;
+     let s3 = if used.s3 { run_s3(a, declared_s3)? } else { S3Api::Blocking };
++    if s3 == S3Api::Rdma {
++        #[cfg(not(feature = "cuobj"))]
++        {
++            aeiou::usage!(
++                "--s3 rdma: this binary was built without --features cuobj; rebuild with cargo build --release --features cuobj (no silent TCP fallback){}",
++                layers.from(&["s3"])
++            );
++        }
++        #[cfg(feature = "cuobj")]
++        {
++            endpoints.init_rdma()?;
++        }
++    }
+     if used.posix && used.s3 && backend.event_loop() != s3.event_loop() {
+         aeiou::usage!(
+             "--posix {} with --s3 {}: one is event-driven and the other a thread per actor; a run with both protocols takes APIs of one kind until a traced application shows the mix (DESIGN_REVIEW.md §3.65){}",
+diff --git a/runner/aeiou/src/object.rs b/runner/aeiou/src/object.rs
+index 68263d07..43983576 100644
+--- a/runner/aeiou/src/object.rs
++++ b/runner/aeiou/src/object.rs
+@@ -640,6 +640,8 @@ mod imp {
+     /// keeps no parts.
+     pub struct Upload {
+         s3: AmazonS3,
++        #[cfg(feature = "cuobj")]
++        rdma: Option<std::sync::Arc<crate::cuobj::RdmaTransport>>,
+         key: Path,
+         show: String,
+         part: usize,
+@@ -726,12 +728,20 @@ mod imp {
+         pub async fn finish_at(mut self, into: &Store, to_rest: &str) -> io::Result<()> {
+             let key = into.key(to_rest)?;
+             let show = into.show(to_rest);
++            #[cfg(feature = "cuobj")]
++            if let Some(tx) = into.rdma.get() {
++                return tx.put(key.as_ref(), &self.buf[..self.filled]);
++            }
+             let data = self.payload();
+             into.s3.put(&key, data).await.map(|_| ()).map_err(|e| io_err(&show, e))
+         }
+ 
+         pub async fn finish(mut self) -> io::Result<()> {
+             if self.multi.is_none() {
++                #[cfg(feature = "cuobj")]
++                if let Some(tx) = &self.rdma {
++                    return tx.put(self.key.as_ref(), &self.buf[..self.filled]);
++                }
+                 let data = self.payload();
+                 return self.s3.put(&self.key, data).await.map(|_| ()).map_err(|e| io_err(&self.show, e));
+             }
+@@ -824,6 +834,8 @@ mod imp {
+     /// `[offset, offset + buf.len())` into `buf` (fewer at its end, none past it).
+     pub struct Reader {
+         s3: AmazonS3,
++        #[cfg(feature = "cuobj")]
++        rdma: Option<std::sync::Arc<crate::cuobj::RdmaTransport>>,
+         key: Path,
+         show: String,
+         offset: u64,
+@@ -834,6 +846,10 @@ mod imp {
+             if buf.is_empty() {
+                 return Ok(0);
+             }
++            #[cfg(feature = "cuobj")]
++            if let Some(tx) = self.rdma {
++                return tx.get(self.key.as_ref(), self.offset, buf);
++            }
+             let range: Range<u64> = self.offset..self.offset + buf.len() as u64;
+             let opts = GetOptions { range: Some(GetRange::Bounded(range)), ..Default::default() };
+             let r = match self.s3.get_opts(&self.key, opts).await {
+@@ -860,6 +876,10 @@ mod imp {
+     pub struct Store {
+         uri: String,
+         s3: AmazonS3,
++        #[cfg(feature = "cuobj")]
++        bucket: String,
++        #[cfg(feature = "cuobj")]
++        rdma: std::sync::OnceLock<std::sync::Arc<crate::cuobj::RdmaTransport>>,
+         prefix: String,
+         place: (String, String),
+     }
+@@ -1012,7 +1032,29 @@ mod imp {
+             }
+             let place = (b.get_config_value(&AmazonS3ConfigKey::Endpoint).unwrap_or_default(), bucket.to_string());
+             let s3 = b.build().map_err(|e| anyhow::anyhow!("{uri}: {e}"))?;
+-            Ok(Store { uri: uri.trim_end_matches('/').to_string(), s3, prefix: prefix.trim_matches('/').to_string(), place })
++            Ok(Store {
++                uri: uri.trim_end_matches('/').to_string(),
++                s3,
++                #[cfg(feature = "cuobj")]
++                bucket: bucket.to_string(),
++                #[cfg(feature = "cuobj")]
++                rdma: std::sync::OnceLock::new(),
++                prefix: prefix.trim_matches('/').to_string(),
++                place,
++            })
++        }
++
++        /// Initialize the S3/RDMA transport for this store (--s3 rdma with --features cuobj).
++        /// Fails loudly if libcuobjclient.so cannot be loaded or is not connected.
++        #[cfg(feature = "cuobj")]
++        pub fn init_rdma(&self) -> anyhow::Result<()> {
++            if self.rdma.get().is_some() {
++                return Ok(());
++            }
++            let tx = crate::cuobj::RdmaTransport::from_env(&self.bucket)
++                .map_err(|e| anyhow::anyhow!("{}: S3/RDMA init failed: {e}", self.uri))?;
++            let _ = self.rdma.set(std::sync::Arc::new(tx));
++            Ok(())
+         }
+ 
+         pub fn uri(&self) -> &str {
+@@ -1057,7 +1099,14 @@ mod imp {
+ 
+         /// The ranged `GET` of a read at `offset` of `rest`, owning what it needs.
+         pub fn read(&self, rest: &str, offset: u64) -> io::Result<Reader> {
+-            Ok(Reader { s3: self.s3.clone(), key: self.key(rest)?, show: self.show(rest), offset })
++            Ok(Reader {
++                s3: self.s3.clone(),
++                #[cfg(feature = "cuobj")]
++                rdma: self.rdma.get().cloned(),
++                key: self.key(rest)?,
++                show: self.show(rest),
++                offset,
++            })
+         }
+ 
+         /// `HEAD`: the object's size; for no object, size 0 when a `LIST` finds a key below
+@@ -1116,7 +1165,7 @@ mod imp {
+         /// An upload of the object at `rest`, in parts of `--object-part-mib`; nothing is
+         /// sent until a part fills or the handle closes.
+         pub fn upload(&self, rest: &str) -> io::Result<Upload> {
+-            Ok(Upload { s3: self.s3.clone(), key: self.key(rest)?, show: self.show(rest), part: super::part_size() as usize, buf: Vec::new(), filled: 0, written: 0, multi: None, parts: 0 })
++            Ok(Upload { s3: self.s3.clone(), #[cfg(feature = "cuobj")] rdma: self.rdma.get().cloned(), key: self.key(rest)?, show: self.show(rest), part: super::part_size() as usize, buf: Vec::new(), filled: 0, written: 0, multi: None, parts: 0 })
+         }
+ 
+         /// `DELETE` (a missing key is no error, as S3 has it).
+@@ -1307,7 +1356,7 @@ mod imp {
+         fn a_part_buffer_is_made_before_the_write_and_filled_again() {
+             let n = super::super::part_size() as usize;
+             let s3 = AmazonS3Builder::new().with_bucket_name("b").with_region("us-east-1").with_endpoint("http://127.0.0.1:9").with_allow_http(true).build().unwrap();
+-            let mut up = Upload { s3, key: Path::from("k"), show: "s3://b/k".into(), part: n, buf: Vec::new(), filled: 0, written: 0, multi: None, parts: 0 };
++            let mut up = Upload { s3, #[cfg(feature = "cuobj")] rdma: None, key: Path::from("k"), show: "s3://b/k".into(), part: n, buf: Vec::new(), filled: 0, written: 0, multi: None, parts: 0 };
+             let pooled = || POOL.with(|p| p.lock().unwrap().iter().map(|v| v.as_ptr() as usize).collect::<Vec<_>>());
+             reserve(n as u64 + 1);
+             let made = pooled();
+@@ -1368,7 +1417,7 @@ mod imp {
+             let log = Arc::new(Mutex::new(Vec::new()));
+             let part = 5usize << 20;
+             let fake = Fake { log: log.clone(), parts: super::super::MAX_PARTS - 1, ..Fake::default() };
+-            let mut up = Upload { s3, key: Path::from("k"), show: "s3://b/k".into(), part, buf: Vec::new(), filled: 0, written: 0, multi: Some(Box::new(fake)), parts: super::super::MAX_PARTS - 1 };
++            let mut up = Upload { s3, #[cfg(feature = "cuobj")] rdma: None, key: Path::from("k"), show: "s3://b/k".into(), part, buf: Vec::new(), filled: 0, written: 0, multi: Some(Box::new(fake)), parts: super::super::MAX_PARTS - 1 };
+             // part 10,000 goes out
+             block(up.send(Parts(vec![PutPayload::from(vec![0; 1])]))).unwrap();
+             assert_eq!(*log.lock().unwrap(), ["part 10000 1"]);
+diff --git a/runner/aeiou/tests/object.rs b/runner/aeiou/tests/object.rs
+index 38b25311..f3622d5e 100644
+--- a/runner/aeiou/tests/object.rs
++++ b/runner/aeiou/tests/object.rs
+@@ -1380,3 +1380,42 @@ fn direct_put_eliminates_copy_object_on_s3_kv_writes() {
+     assert_eq!(doc_nat["object_copy_objects"], 0);
+     assert_eq!(doc_nat["verdict"]["ok"], true);
+ }
++
++#[test]
++fn s3_rdma_reports_missing_feature_or_missing_cuobj_without_tcp_fallback() {
++    let dir = tmpdir("obj-rdma-mode");
++    let root = dir.join("root");
++    std::fs::create_dir(&root).unwrap();
++    let p = object_variant("lmcache_shared_fs", &["kv"], &dir);
++    let o = aeiou(
++        None,
++        &[
++            "run",
++            p.to_str().unwrap(),
++            "--replicas",
++            "1",
++            "--root",
++            root.to_str().unwrap(),
++            "--endpoint",
++            "kv=s3://bench/x",
++            "--endpoint",
++            "sysp=/p/sysp",
++            "--endpoint",
++            "subp=/p/subp",
++            "--s3",
++            "rdma",
++        ],
++    );
++    assert!(!o.status.success(), "--s3 rdma must fail cleanly when cuobj or libcuobjclient.so is absent");
++    let err = String::from_utf8_lossy(&o.stderr);
++    #[cfg(not(feature = "cuobj"))]
++    assert!(
++        err.contains("--features cuobj"),
++        "expected missing --features cuobj message, got: {err}"
++    );
++    #[cfg(feature = "cuobj")]
++    assert!(
++        err.contains("S3/RDMA") || err.contains("libcuobjclient"),
++        "expected S3/RDMA init error without TCP fallback, got: {err}"
++    );
++}
+-- 
+2.47.3
+

@@ -1,0 +1,324 @@
+From 5b0de007895a84a346df1b5943cc460eb71d8237 Mon Sep 17 00:00:00 2001
+From: Hawkeye <hawkeye@localhost>
+Date: Sun, 20 Dec 2026 20:13:36 -0500
+Subject: [PATCH 2/3] Add --object-direct-put for zero-CopyObject KV writes on
+ S3
+
+---
+ runner/aeiou/src/main.rs     | 21 ++++++++
+ runner/aeiou/src/object.rs   | 61 +++++++++++++++++++++++
+ runner/aeiou/src/options.rs  |  2 +-
+ runner/aeiou/tests/object.rs | 94 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 177 insertions(+), 1 deletion(-)
+
+diff --git a/runner/aeiou/src/main.rs b/runner/aeiou/src/main.rs
+index 2a23acbf..07ef81c7 100644
+--- a/runner/aeiou/src/main.rs
++++ b/runner/aeiou/src/main.rs
+@@ -644,6 +644,10 @@ struct RunCmd {
+     /// its close when it fits in one. Only with a name placed in an object store. Default 8.
+     #[arg(long, value_name = "MIB", help_heading = "Object engine")]
+     object_part_mib: Option<u64>,
++    /// Issue direct PUTs to the final object key for .tmp -> final rename patterns on S3
++    /// namespaces instead of PUT + CopyObject + DELETE. Only with a name placed in an object store.
++    #[arg(long, help_heading = "Object engine")]
++    object_direct_put: bool,
+     /// This host's index among --ranks hosts. Default 0.
+     #[arg(long, value_name = "R", help_heading = "Several hosts")]
+     rank: Option<i64>,
+@@ -778,6 +782,7 @@ struct RunOptions {
+     mmap_consume: Option<String>,
+     object_threads: Option<usize>,
+     object_part_mib: Option<u64>,
++    object_direct_put: bool,
+     rank: i64,
+     ranks: i64,
+     coordinator: Option<String>,
+@@ -872,6 +877,7 @@ fn resolve_run(mut a: RunCmd, config: Option<&Path>) -> Result<(RunOptions, Laye
+         mmap_consume: l.layered("mmap-consume", a.mmap_consume, None)?,
+         object_threads: l.layered("object-threads", a.object_threads, None)?,
+         object_part_mib: l.layered("object-part-mib", a.object_part_mib, None)?,
++        object_direct_put: l.flag("object-direct-put", None, a.object_direct_put)?,
+         rank: l.layered("rank", a.rank, Some(0))?.unwrap_or(0),
+         ranks: l.layered("ranks", a.ranks, Some(1))?.unwrap_or(1),
+         coordinator: l.layered("coordinator", a.coordinator, None)?,
+@@ -1854,6 +1860,15 @@ fn run_checked(a: &mut RunOptions, layers: &mut Layers, doc: &mut aeiou::report:
+     }
+     let object_threads = object_engine(&endpoints, a.object_threads, layers)?;
+     let object_part = object_part(&endpoints, a.object_part_mib, layers)?;
++    let object_direct_put = if !endpoints.any_object() {
++        if a.object_direct_put && !layers.pass_over("object-direct-put", NO_OBJECT_STORE) {
++            aeiou::usage!("--object-direct-put: {NO_OBJECT_STORE}{}", layers.from(&["object-direct-put"]));
++        }
++        false
++    } else {
++        aeiou::object::set_direct_put(a.object_direct_put);
++        a.object_direct_put
++    };
+     let expect_fingerprint = match &a.expect_fingerprint {
+         None => None,
+         Some(h) => Some(u64::from_str_radix(h.trim_start_matches("0x"), 16).map_err(|_| usage::err(format!("--expect-fingerprint {h}: not hex")))?),
+@@ -2057,6 +2072,9 @@ fn run_checked(a: &mut RunOptions, layers: &mut Layers, doc: &mut aeiou::report:
+     if let Some(n) = object_part {
+         doc.set("object_part_mib", serde_json::json!(n));
+     }
++    if endpoints.any_object() {
++        doc.set("object_direct_put", serde_json::json!(object_direct_put));
++    }
+ 
+     let checks = run::check_datasets_subset(loaded, cfg, &(a.root.as_path(), &endpoints), &subsets)?;
+     for c in &checks {
+@@ -2475,6 +2493,9 @@ fn run_connected(
+     doc.started = Some(started);
+     doc.finished = Some(finished);
+     doc.host = Some(aeiou::report::result(&report, doc.full_takes)?);
++    if opts.endpoints.any_object() {
++        doc.set("object_copy_objects", serde_json::json!(aeiou::object::copy_count()));
++    }
+     doc.fingerprint = Some(report.stats.fingerprint);
+     doc.whole_run = tcp.is_none();
+     if tcp.is_some() {
+diff --git a/runner/aeiou/src/object.rs b/runner/aeiou/src/object.rs
+index a60a2124..68263d07 100644
+--- a/runner/aeiou/src/object.rs
++++ b/runner/aeiou/src/object.rs
+@@ -61,6 +61,27 @@ pub const MIN_PART: u64 = 5 << 20;
+ pub const MAX_PART: u64 = 5 << 30;
+ 
+ static PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(DEFAULT_PART);
++static DIRECT_PUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static COPY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Enable or disable direct-PUT staging for .tmp -> final renames on object namespaces (--object-direct-put).
++pub fn set_direct_put(on: bool) {
++    DIRECT_PUT.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn direct_put() -> bool {
++    DIRECT_PUT.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Number of S3 CopyObject calls issued by rename in this process.
++pub fn copy_count() -> u64 {
++    COPY_COUNT.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++fn staged() -> &'static std::sync::Mutex<std::collections::HashMap<String, Upload>> {
++    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Upload>>> = std::sync::OnceLock::new();
++    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
++}
+ 
+ /// The part size of the run's uploads (`--object-part-mib`), set before the first open.
+ pub fn set_part_size(n: u64) {
+@@ -275,6 +296,10 @@ pub(crate) fn start<'a>(store: &Arc<Store>, rest: String, sh: &crate::run::Share
+                 // its path was unlinked while it was open: POSIX leaves no file, so the upload
+                 // is abandoned (its parts, if any went out, aborted) and makes no object
+                 Some(Some(up)) if unlinked => Step::Send(Box::pin(async move { Answer::Done(up.discard().await.map(|_| 0)) })),
++                Some(Some(up)) if direct_put() && op.path.ends_with(".tmp") && up.can_stage() => {
++                    staged().lock().unwrap().insert(op.path.to_string(), up);
++                    Step::Done(Ok(0))
++                }
+                 Some(Some(up)) => Step::Send(Box::pin(async move { Answer::Done(up.finish().await.map(|_| 0)) })),
+             }
+         }
+@@ -341,11 +366,19 @@ pub(crate) fn start<'a>(store: &Arc<Store>, rest: String, sh: &crate::run::Share
+             }
+         }
+         OpKind::Stat => {
++            if direct_put() {
++                if let Some(len) = staged().lock().unwrap().get(op.path).map(|u| u.written() as i64) {
++                    return Step::Done(Ok(len));
++                }
++            }
+             let f = store.stat(&rest);
+             Step::Send(Box::pin(async move { Answer::Done(f.await) }))
+         }
+         // contract 0.42: a HEAD, as `stat` (decided 2026-12-15); ENOENT for a missing object
+         OpKind::Access => {
++            if direct_put() && staged().lock().unwrap().contains_key(op.path) {
++                return Step::Done(Ok(0));
++            }
+             let f = store.stat(&rest);
+             Step::Send(Box::pin(async move { Answer::Done(f.await.map(|_| 0)) }))
+         }
+@@ -361,6 +394,9 @@ pub(crate) fn start<'a>(store: &Arc<Store>, rest: String, sh: &crate::run::Share
+             if let Some(h) = a.fds.get(op.path).as_deref().and_then(|f| f.as_object()).filter(|h| h.upload.is_some()) {
+                 h.unlinked.store(true, std::sync::atomic::Ordering::Relaxed);
+             }
++            if direct_put() && staged().lock().unwrap().remove(op.path).is_some() {
++                return Step::Done(Ok(0));
++            }
+             let f = store.delete(&rest);
+             Step::Send(Box::pin(async move { Answer::Removed(f.await) }))
+         }
+@@ -378,6 +414,11 @@ pub(crate) fn start<'a>(store: &Arc<Store>, rest: String, sh: &crate::run::Share
+             if a.fds.get(op.path).as_deref().and_then(|f| f.as_object()).is_some_and(|h| h.upload.is_some() && !h.unlinked.load(std::sync::atomic::Ordering::Relaxed)) {
+                 return Step::Done(Err(error(libc::EBUSY, format!("rename {} to {to}: the handle open on {} has an upload its close never sent; an object is made by its close, so it is renamed after it (V18)", op.path, op.path))));
+             }
++            if direct_put() {
++                if let Some(up) = staged().lock().unwrap().remove(op.path) {
++                    return Step::Send(Box::pin(async move { Answer::Renamed(up.finish_at(&to_store, &to_rest).await) }));
++                }
++            }
+             let f = store.rename(&rest, &to_store, &to_rest);
+             Step::Send(Box::pin(async move { Answer::Renamed(f.await) }))
+         }
+@@ -676,6 +717,19 @@ mod imp {
+         /// The `close`: one `PUT` of what is written when no part has gone out, else the
+         /// last part and the completion. The upload stays the handle's until it completes, so
+         /// a close stopped on the way (a run that failed) aborts it.
++        pub fn can_stage(&self) -> bool {
++            self.multi.is_none()
++        }
++
++        /// Direct-PUT a staged single-shot upload straight to the destination key without writing
++        /// or copying a temporary object.
++        pub async fn finish_at(mut self, into: &Store, to_rest: &str) -> io::Result<()> {
++            let key = into.key(to_rest)?;
++            let show = into.show(to_rest);
++            let data = self.payload();
++            into.s3.put(&key, data).await.map(|_| ()).map_err(|e| io_err(&show, e))
++        }
++
+         pub async fn finish(mut self) -> io::Result<()> {
+             if self.multi.is_none() {
+                 let data = self.payload();
+@@ -1081,6 +1135,7 @@ mod imp {
+             let (s3, f, t, show) = (self.s3.clone(), self.key(from), into.key(to), self.show(from));
+             Box::pin(async move {
+                 let (f, t) = (f?, t?);
++                super::COPY_COUNT.fetch_add(1, Ordering::Relaxed);
+                 if let Err(e) = s3.copy(&f, &t).await {
+                     let size = s3.head(&f).await.map(|m| m.size).unwrap_or(0);
+                     return Err(too_big_to_copy(&show, size, &e).unwrap_or_else(|| io_err(&show, e)));
+@@ -1413,6 +1468,12 @@ mod imp {
+         pub async fn send(&mut self, _: Parts) -> io::Result<()> {
+             match *self {}
+         }
++        pub fn can_stage(&self) -> bool {
++            match self {}
++        }
++        pub async fn finish_at(self, _: &Store, _: &str) -> io::Result<()> {
++            match self {}
++        }
+         pub async fn finish(self) -> io::Result<()> {
+             match self {}
+         }
+diff --git a/runner/aeiou/src/options.rs b/runner/aeiou/src/options.rs
+index d0e0d111..4ab5a738 100644
+--- a/runner/aeiou/src/options.rs
++++ b/runner/aeiou/src/options.rs
+@@ -41,7 +41,7 @@ pub const SUBCOMMANDS: &[&str] = &["check", "dry-run", "datagen", "run", "cases"
+ /// `main.rs` keeps it equal to the clap definitions.
+ pub const ALL_OPTIONS: &[&str] = &[
+     "files", "abstract", "param", "params-file", "case", "case-file", "case-run", "workloads", "expect-case-sha", "expect-workload-id", "replicas", "seed", "posix", "cache", "s3", "root", "endpoint", "threads", "buffer-mib", "write-compress", "time-scale",
+-    "iowq-max-workers", "sqpoll", "sqpoll-shared", "defer-taskrun", "coop-taskrun", "aio-depth", "mmap-mode", "mmap-consume", "object-threads", "object-part-mib", "rank", "ranks",
++    "iowq-max-workers", "sqpoll", "sqpoll-shared", "defer-taskrun", "coop-taskrun", "aio-depth", "mmap-mode", "mmap-consume", "object-threads", "object-part-mib", "object-direct-put", "rank", "ranks",
+     "coordinator", "rank-rotate", "subset", "expect-fingerprint", "expect-dataset-id", "max-gap", "require-cold", "drop-caches", "clean-namespaces",
+     "ignore-limits", "ignore-space", "on-certain-failure", "lag-ceiling", "stale-window", "hook", "series", "expect-demand", "results", "report-takes", "dedupe", "compress", "dataset", "gpu", "steps", "limit", "metrics", "metrics-block",
+     "metrics-json", "emit-trace", "order", "instances", "instance-let", "st-blksize", "writers", "progress-secs", "resume", "grow", "shrink", "settle", "config", "name", "where", "json",
+diff --git a/runner/aeiou/tests/object.rs b/runner/aeiou/tests/object.rs
+index 8e580296..38b25311 100644
+--- a/runner/aeiou/tests/object.rs
++++ b/runner/aeiou/tests/object.rs
+@@ -1286,3 +1286,97 @@ fn a_timeline_with_an_object_namespace_runs_on_s3_blocking_and_async() {
+         assert_eq!(doc["verdict"]["ok"], true, "{mode}: {doc}");
+     }
+ }
++
++#[test]
++fn direct_put_eliminates_copy_object_on_s3_kv_writes() {
++    let m = minio("direct_put_eliminates_copy_object_on_s3_kv_writes");
++    let dir = tmpdir("direct_put");
++    let rf = |n: &str| serde_json::json!({"ref": n});
++
++    // 1) Staged .tmp -> .data KV timeline with --object-direct-put vs without it
++    let staged_ast = dir.join("staged.ast.json");
++    let staged_session = serde_json::json!([
++        {"let": {"name": "tmp", "value": {"object": {"namespace": "kv", "fields": {"key": {"index": "k"}, "ext": "tmp"}}}}},
++        {"let": {"name": "fin", "value": {"object": {"namespace": "kv", "fields": {"key": {"index": "k"}, "ext": "data"}}}}},
++        {"open": {"file": rf("tmp"), "flags": ["WRONLY", "CREAT", "TRUNC"]}},
++        {"write": {"file": rf("tmp"), "len": 65536}},
++        {"close": {"file": rf("tmp")}},
++        {"rename": {"from": rf("tmp"), "to": rf("fin")}},
++        {"stat": {"file": rf("fin")}},
++        {"open": {"file": rf("fin"), "flags": ["RDONLY"]}},
++        {"read": {"file": rf("fin"), "len": 65536}},
++        {"close": {"file": rf("fin")}},
++        {"unlink": {"file": rf("fin")}}
++    ]);
++    let staged_text = serde_json::json!({
++        "ast": "0.36",
++        "name": "kv_staged_direct_put",
++        "namespaces": {"kv": {"pattern": "kv/{key}.{ext}", "fields": {"key": "int", "ext": "str"}, "size": "as_written", "seed": 11, "protocol": "s3"}},
++        "actors": {"srv": {"count": 1, "body": [{"timeline": {"name": "tl", "body": [{"parallel": {"index": "k", "width": 3, "body": staged_session}}]}}]}}
++    }).to_string();
++    std::fs::write(&staged_ast, crate::common::bound_once_text(&staged_text)).unwrap();
++    let staged_s = staged_ast.to_str().unwrap();
++    let want_staged = fingerprint(&ok(&aeiou(None, &["dry-run", staged_s, "--replicas", "1"])));
++    let root = dir.join("root");
++    let root_s = root.to_str().unwrap();
++
++    // Without --object-direct-put: rename issues 3 CopyObjects
++    let res_copy = crate::common::results("dp", "copy");
++    ok(&aeiou(Some(&m), &[
++        "run", staged_s, "--replicas", "1", "--root", root_s,
++        "--endpoint", "kv=s3://bench/dp_copy", "--clean-namespaces",
++        "--expect-fingerprint", &want_staged,
++        "--results", res_copy.prefix().to_str().unwrap(),
++    ]));
++    let doc_copy: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(res_copy.report()).unwrap()).unwrap();
++    assert_eq!(doc_copy["object_direct_put"], false);
++    assert_eq!(doc_copy["object_copy_objects"], 3);
++
++    // With --object-direct-put: zero CopyObjects, same exact fingerprint, HEAD/GET/DELETE all succeed
++    let res_dp = crate::common::results("dp", "direct");
++    ok(&aeiou(Some(&m), &[
++        "run", staged_s, "--replicas", "1", "--root", root_s,
++        "--endpoint", "kv=s3://bench/dp_direct", "--clean-namespaces",
++        "--object-direct-put",
++        "--expect-fingerprint", &want_staged,
++        "--results", res_dp.prefix().to_str().unwrap(),
++    ]));
++    let doc_dp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(res_dp.report()).unwrap()).unwrap();
++    assert_eq!(doc_dp["object_direct_put"], true);
++    assert_eq!(doc_dp["object_copy_objects"], 0);
++    assert_eq!(doc_dp["verdict"]["ok"], true);
++
++    // 2) Native direct-PUT KV timeline (open final key directly -> write -> close -> HEAD -> GET -> DELETE)
++    let native_ast = dir.join("native.ast.json");
++    let native_session = serde_json::json!([
++        {"let": {"name": "fin", "value": {"object": {"namespace": "kv", "fields": {"key": {"index": "k"}, "ext": "data"}}}}},
++        {"open": {"file": rf("fin"), "flags": ["WRONLY", "CREAT", "TRUNC"]}},
++        {"write": {"file": rf("fin"), "len": 65536}},
++        {"close": {"file": rf("fin")}},
++        {"stat": {"file": rf("fin")}},
++        {"open": {"file": rf("fin"), "flags": ["RDONLY"]}},
++        {"read": {"file": rf("fin"), "len": 65536}},
++        {"close": {"file": rf("fin")}},
++        {"unlink": {"file": rf("fin")}}
++    ]);
++    let native_text = serde_json::json!({
++        "ast": "0.36",
++        "name": "kv_native_direct_put",
++        "namespaces": {"kv": {"pattern": "kv/{key}.{ext}", "fields": {"key": "int", "ext": "str"}, "size": "as_written", "seed": 13, "protocol": "s3"}},
++        "actors": {"srv": {"count": 1, "body": [{"timeline": {"name": "tl", "body": [{"parallel": {"index": "k", "width": 3, "body": native_session}}]}}]}}
++    }).to_string();
++    std::fs::write(&native_ast, crate::common::bound_once_text(&native_text)).unwrap();
++    let native_s = native_ast.to_str().unwrap();
++    let want_native = fingerprint(&ok(&aeiou(None, &["dry-run", native_s, "--replicas", "1"])));
++    let res_nat = crate::common::results("dp", "native");
++    ok(&aeiou(Some(&m), &[
++        "run", native_s, "--replicas", "1", "--root", root_s,
++        "--endpoint", "kv=s3://bench/dp_native", "--clean-namespaces",
++        "--s3", "async",
++        "--expect-fingerprint", &want_native,
++        "--results", res_nat.prefix().to_str().unwrap(),
++    ]));
++    let doc_nat: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(res_nat.report()).unwrap()).unwrap();
++    assert_eq!(doc_nat["object_copy_objects"], 0);
++    assert_eq!(doc_nat["verdict"]["ok"], true);
++}
+-- 
+2.47.3
+

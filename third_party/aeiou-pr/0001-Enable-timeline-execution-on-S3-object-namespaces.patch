@@ -1,0 +1,180 @@
+From 8bf40f5110d44a634b6f1a464e9dd97e3005d6d7 Mon Sep 17 00:00:00 2001
+From: Hawkeye <hawkeye@localhost>
+Date: Sun, 20 Dec 2026 19:55:46 -0500
+Subject: [PATCH 1/3] Enable timeline execution on S3 object namespaces
+
+---
+ runner/aeiou/src/main.rs     |  3 --
+ runner/aeiou/src/object.rs   |  9 +++-
+ runner/aeiou/src/run.rs      |  3 ++
+ runner/aeiou/src/uring.rs    |  3 ++
+ runner/aeiou/tests/object.rs | 80 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/runner/aeiou/src/main.rs b/runner/aeiou/src/main.rs
+index 49c17b2c..2a23acbf 100644
+--- a/runner/aeiou/src/main.rs
++++ b/runner/aeiou/src/main.rs
+@@ -1813,9 +1813,6 @@ fn run_checked(a: &mut RunOptions, layers: &mut Layers, doc: &mut aeiou::report:
+         aeiou::usage!("{}: a timeline whose order follows the run (`order: run`) is run with --results PREFIX, where the log of its order is written: a run that leaves no log of its order cannot be checked", a.abstract_path.display());
+     }
+     if loaded.ast.has_timeline() {
+-        if used.s3 {
+-            bail!("{}: a `timeline` with an object namespace is not run yet (brief item 72 (7))", a.abstract_path.display());
+-        }
+         if a.time_scale != 1.0 {
+             aeiou::usage!("--time-scale {}: a timeline's planned clock is the workload, so it runs at 1{}", a.time_scale, layers.from(&["time-scale"]));
+         }
+diff --git a/runner/aeiou/src/object.rs b/runner/aeiou/src/object.rs
+index 8c9d489f..a60a2124 100644
+--- a/runner/aeiou/src/object.rs
++++ b/runner/aeiou/src/object.rs
+@@ -131,7 +131,7 @@ impl Handle {
+     }
+ }
+ 
+-pub use imp::{block, quiesce, reserve, set_threads, spawn, threads, Reader, Spawned, Store, Upload};
++pub use imp::{block, quiesce, reserve, set_threads, spawn, threads, warm, Reader, Spawned, Store, Upload};
+ 
+ /// The requests of the process's engine that the store or the connection failed in a way
+ /// `object_store` sends again (`runner/REFERENCE.md` §16, *Timeouts and retries*), by cause:
+@@ -441,6 +441,11 @@ mod imp {
+         THREADS.load(Ordering::Relaxed)
+     }
+ 
++    /// Warm the tokio runtime ahead of a timeline's planned time 0 so the first S3 op does not pay runtime startup inside its lateness.
++    pub fn warm() {
++        let _ = runtime();
++    }
++
+     fn runtime() -> &'static tokio::runtime::Runtime {
+         RUNTIME.get_or_init(|| {
+             tokio::runtime::Builder::new_multi_thread()
+@@ -1369,6 +1374,8 @@ mod imp {
+         pub fn cancel(&self) {}
+     }
+ 
++    pub fn warm() {}
++
+     pub fn quiesce(_: std::time::Duration) -> bool {
+         true
+     }
+diff --git a/runner/aeiou/src/run.rs b/runner/aeiou/src/run.rs
+index 42483c82..73359405 100644
+--- a/runner/aeiou/src/run.rs
++++ b/runner/aeiou/src/run.rs
+@@ -4375,6 +4375,9 @@ impl Runner {
+     fn timeline(&mut self, model: &'static Model<'static>, template: &'static str, actor: i64, count: i64) -> Result<()> {
+         let (tx, rx) = mpsc::channel::<LaneMsg>();
+         let mut threads: Vec<(mpsc::Sender<LaneJob>, JoinHandle<Stats>)> = Vec::new();
++        if self.sh.opts.endpoints.any_object() {
++            crate::object::warm();
++        }
+         let mut ex = crate::exec::Exec::new();
+         ex.configure(&self.sh.opts.timeline);
+         let r = self.timeline_loop(model, template, actor, count, &tx, &rx, &mut threads, &mut ex);
+diff --git a/runner/aeiou/src/uring.rs b/runner/aeiou/src/uring.rs
+index fb68c561..360c2246 100644
+--- a/runner/aeiou/src/uring.rs
++++ b/runner/aeiou/src/uring.rs
+@@ -1222,6 +1222,9 @@ impl<E: Engine> Loop<E> {
+                 let feed = crate::order::Feed::new(self.sh.opts.timeline.order_log.as_deref(), template, actor);
+                 let mut ex = crate::exec::Exec::new();
+                 ex.configure(&self.sh.opts.timeline);
++                if self.sh.opts.endpoints.any_object() {
++                    crate::object::warm();
++                }
+                 let d = TlDrive { plan, ex, ahead: None, t0: Instant::now(), lanes: Vec::new(), keep: crate::exec::RETIRE_FLOOR, timer: None, stopping: false, feed };
+                 self.add_task(Prog::Tl(Box::new(d)), a, None, Role::Main, true);
+                 continue;
+diff --git a/runner/aeiou/tests/object.rs b/runner/aeiou/tests/object.rs
+index b6515dc4..8e580296 100644
+--- a/runner/aeiou/tests/object.rs
++++ b/runner/aeiou/tests/object.rs
+@@ -1206,3 +1206,83 @@ fn an_object_namespace_reports_no_st_blksize_and_takes_the_fallback() {
+     assert!(out.contains("storage-reported: b=4096 (st_blksize of `o`: the fallback, none reported)"), "{out}");
+     assert!(!root.join("out").exists(), "nothing probed on the local root for an object namespace");
+ }
++
++#[test]
++fn a_timeline_with_an_object_namespace_runs_on_s3_blocking_and_async() {
++    let m = minio("a_timeline_with_an_object_namespace_runs_on_s3_blocking_and_async");
++    let dir = tmpdir("tl_s3");
++    let ast = dir.join("tl_kv.ast.json");
++    let rf = |n: &str| serde_json::json!({"ref": n});
++    let session = serde_json::json!([
++        {"compute": {"ns": {"mul": [{"index": "k"}, 2_000_000]}}},
++        {"let": {"name": "tmp", "value": {"object": {"namespace": "kv", "fields": {"key": {"index": "k"}, "ext": "tmp"}}}}},
++        {"let": {"name": "fin", "value": {"object": {"namespace": "kv", "fields": {"key": {"index": "k"}, "ext": "data"}}}}},
++        {"group": {"name": "g_store", "measure": "store", "body": [
++            {"open": {"file": rf("tmp"), "flags": ["WRONLY", "CREAT", "TRUNC"]}},
++            {"write": {"file": rf("tmp"), "len": 65536}},
++            {"close": {"file": rf("tmp")}},
++            {"rename": {"from": rf("tmp"), "to": rf("fin")}}
++        ]}},
++        {"group": {"name": "g_load", "measure": "load", "body": [
++            {"stat": {"file": rf("fin")}},
++            {"open": {"file": rf("fin"), "flags": ["RDONLY"]}},
++            {"read": {"file": rf("fin"), "len": 65536}},
++            {"close": {"file": rf("fin")}}
++        ]}},
++        {"unlink": {"file": rf("fin")}}
++    ]);
++    let text = serde_json::json!({
++        "ast": "0.36",
++        "name": "tl_kv_s3",
++        "namespaces": {
++            "kv": {
++                "pattern": "kv/{key}.{ext}",
++                "fields": {"key": "int", "ext": "str"},
++                "size": "as_written",
++                "seed": 7,
++                "protocol": "s3"
++            }
++        },
++        "actors": {
++            "srv": {
++                "count": 1,
++                "body": [{"timeline": {"name": "tl", "body": [{"parallel": {"index": "k", "width": 3, "body": session}}]}}]
++            }
++        }
++    }).to_string();
++    std::fs::write(&ast, crate::common::bound_once_text(&text)).unwrap();
++    let ast_s = ast.to_str().unwrap();
++    let want = fingerprint(&ok(&aeiou(None, &["dry-run", ast_s, "--replicas", "1"])));
++    let root = dir.join("root");
++    let root_s = root.to_str().unwrap();
++
++    for mode in ["blocking", "async"] {
++        let res = crate::common::results("tl_s3", mode);
++        let out = ok(&aeiou(
++            Some(&m),
++            &[
++                "run", ast_s,
++                "--replicas", "1",
++                "--root", root_s,
++                "--endpoint", "kv=s3://bench/tl_kv",
++                "--clean-namespaces",
++                "--s3", mode,
++                "--expect-fingerprint", &want,
++                "--results", res.prefix().to_str().unwrap(),
++            ],
++        ));
++        assert!(out.contains("fingerprint matches"), "{mode}: {out}");
++        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(res.report()).unwrap()).unwrap();
++        let tl = &doc["result"]["timeline"];
++        assert_eq!(tl["groups"]["store"]["count"], 3, "{mode}: {tl}");
++        assert_eq!(tl["groups"]["load"]["count"], 3, "{mode}: {tl}");
++        assert_eq!(tl["lag"]["lanes"], 3, "{mode}: {tl}");
++        assert_eq!(doc["result"]["by_kind"]["write"], 3, "{mode}: {doc}");
++        assert_eq!(doc["result"]["by_kind"]["read"], 3, "{mode}: {doc}");
++        assert_eq!(doc["result"]["by_kind"]["rename"], 3, "{mode}: {doc}");
++        assert_eq!(doc["result"]["by_kind"]["unlink"], 3, "{mode}: {doc}");
++        assert_eq!(doc["result"]["bytes_read"], 3 * 65536, "{mode}: {doc}");
++        assert_eq!(doc["result"]["bytes_written"], 3 * 65536, "{mode}: {doc}");
++        assert_eq!(doc["verdict"]["ok"], true, "{mode}: {doc}");
++    }
++}
+-- 
+2.47.3
+

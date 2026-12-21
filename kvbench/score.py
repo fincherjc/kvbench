@@ -395,3 +395,161 @@ def score_run(logdir, sched_dir, curve, ceilings=None, storage_cache_gib=None, g
                      "tiers": summary.get("tiers")},
         "prefill": curve.info() if curve else None, "gates": g,
     }
+
+
+def score_aeiou_run(
+    telemetry: dict,
+    *,
+    headroom: dict | None = None,
+    schedule_summary: dict | None = None,
+    gates: dict | None = None,
+    headroom_gates: dict | None = None,
+    fs_separation_ok: bool | None = None,
+    clock_skew_ms: float = 0.0,
+    clock_skew_max_ms: float = 50.0,
+    config_match: bool = True,
+    m1_margin_p5: float | None = None,
+    raw_miss_frac: float = 0.0,
+    put_lag_p99_s: float = 0.0,
+    read_keepup: float = 1.0,
+    abandoned_reads: int = 0,
+    abandoned_writes: int = 0,
+    storage_errors: int = 0,
+) -> dict:
+    """Score an aeiou-executed kvbench run with headroom-aware INVALID vs FAIL classification.
+
+    Policy (per ARCHITECTURE_V4.md):
+      - Any tripped client headroom gate, fs-separation failure, clock skew, or config/trace
+        mismatch produces INVALID (never penalizes storage).
+      - Storage-caused failures — including aeiou staging overflow / would-be drops when
+        client headroom gates passed — produce FAIL (M3 write absorption), alongside M1, M2,
+        M4, M5, and storage hard errors.
+      - Preserves MLPerf-compatible headline metrics alongside the verdict.
+    """
+    import headroom as headroom_mod
+
+    g = {**GATES, **(gates or {})}
+    hr_data = headroom if headroom is not None else (telemetry.get("headroom") or {})
+    hr_eval = headroom_mod.evaluate_headroom(hr_data, headroom_gates)
+
+    fs_ok = telemetry.get("fs_separation_ok", True) if fs_separation_ok is None else bool(fs_separation_ok)
+
+    invalid_reasons: list[str] = []
+    if not hr_eval["passed"]:
+        invalid_reasons.extend(hr_eval["tripped"])
+    if not fs_ok:
+        issues = telemetry.get("fs_separation_issues") or ["results directory shares filesystem with data"]
+        invalid_reasons.extend(issues)
+    if abs(float(clock_skew_ms)) > float(clock_skew_max_ms):
+        invalid_reasons.append(
+            f"clock skew {clock_skew_ms:.1f} ms > {clock_skew_max_ms:.1f} ms gate"
+        )
+    if not config_match:
+        invalid_reasons.append("configuration or trace/plan hash mismatch")
+
+    groups = telemetry.get("groups") or {}
+    load_grp = groups.get("load") or {}
+    store_grp = groups.get("store") or {}
+    load_p95_ms = load_grp.get("p95_ms")
+    store_p95_ms = store_grp.get("p95_ms")
+
+    staging = telemetry.get("staging") or {}
+    would_be_drops = int(staging.get("total_would_be_drops", 0) or 0)
+    by_kind = telemetry.get("by_kind") or {}
+    write_ops = int(by_kind.get("write", 0) or 0)
+    drop_frac = would_be_drops / max(write_ops + would_be_drops, 1) if would_be_drops > 0 else 0.0
+
+    fail_reasons: list[str] = []
+    gate_results = {
+        "M1_recompute_margin": {"passed": True, "value": m1_margin_p5, "gate": g["margin_k"]},
+        "M2_read_keepup": {"passed": True, "value": read_keepup, "abandoned_reads": abandoned_reads, "gate": g["read_keepup_min"]},
+        "M3_write_absorption": {
+            "passed": True,
+            "would_be_drops": would_be_drops,
+            "drop_frac": round(drop_frac, 6),
+            "put_lag_p99_s": put_lag_p99_s,
+            "abandoned_writes": abandoned_writes,
+        },
+        "M4_read_after_write": {"passed": True, "raw_miss_frac": raw_miss_frac, "gate": g["raw_miss_max"]},
+        "M5_resume_latency": {"passed": True, "load_p95_ms": load_p95_ms, "gate_ms": g["resume_budget_ms"]},
+    }
+
+    if m1_margin_p5 is not None and m1_margin_p5 < g["margin_k"]:
+        gate_results["M1_recompute_margin"]["passed"] = False
+        fail_reasons.append(f"M1 recompute margin p5 {m1_margin_p5:.2f}x < {g['margin_k']}x")
+
+    if read_keepup < g["read_keepup_min"] or abandoned_reads > 0:
+        gate_results["M2_read_keepup"]["passed"] = False
+        fail_reasons.append(
+            f"M2 read keep-up {read_keepup:.3f} (abandoned={abandoned_reads}) failed gate {g['read_keepup_min']}"
+        )
+
+    if would_be_drops > 0 or drop_frac > g["put_drop_max"] or put_lag_p99_s > g["put_lag_p99_max_s"] or abandoned_writes > 0:
+        gate_results["M3_write_absorption"]["passed"] = False
+        fail_reasons.append(
+            f"M3 write absorption failed: staging_would_be_drops={would_be_drops}, "
+            f"drop_frac={drop_frac:.4f}, put_lag_p99_s={put_lag_p99_s:.2f}, abandoned={abandoned_writes}"
+        )
+
+    if raw_miss_frac > g["raw_miss_max"]:
+        gate_results["M4_read_after_write"]["passed"] = False
+        fail_reasons.append(f"M4 read-after-write miss fraction {raw_miss_frac:.4f} > {g['raw_miss_max']}")
+
+    if g["resume_budget_ms"] > 0 and load_p95_ms is not None and load_p95_ms > g["resume_budget_ms"]:
+        gate_results["M5_resume_latency"]["passed"] = False
+        fail_reasons.append(f"M5 resume latency p95 {load_p95_ms:.1f} ms > {g['resume_budget_ms']:.1f} ms")
+
+    if storage_errors > 0:
+        fail_reasons.append(f"storage hard errors: {storage_errors}")
+
+    if invalid_reasons:
+        verdict = "INVALID"
+    elif fail_reasons:
+        verdict = "FAIL"
+    else:
+        verdict = "PASS"
+
+    elapsed_s = max(float(telemetry.get("elapsed_s") or telemetry.get("wall_s") or 1e-9), 1e-9)
+    bytes_read = int(telemetry.get("bytes_read") or 0)
+    bytes_written = int(telemetry.get("bytes_written") or 0)
+    read_bw_gbps = bytes_read / 1e9 / elapsed_s
+    write_bw_gbps = bytes_written / 1e9 / elapsed_s
+
+    kv_bytes_per_tok = None
+    if schedule_summary:
+        kv_bytes_per_tok = (
+            schedule_summary.get("kv_bytes")
+            or (schedule_summary.get("schedule") or {}).get("kv_bytes")
+        )
+    tok_per_s = (
+        round((bytes_read + bytes_written) / float(kv_bytes_per_tok) / elapsed_s, 2)
+        if kv_bytes_per_tok
+        else None
+    )
+
+    return {
+        "verdict": verdict,
+        "invalid_reasons": invalid_reasons,
+        "fail_reasons": fail_reasons,
+        "executor": "aeiou",
+        "headroom": hr_eval,
+        "fs_separation_ok": fs_ok,
+        "clock_skew_ms": clock_skew_ms,
+        "config_match": config_match,
+        "gates": gate_results,
+        "object_direct_put": telemetry.get("object_direct_put"),
+        "object_copy_objects": telemetry.get("object_copy_objects"),
+        "object_retries": telemetry.get("object_retries", 0),
+        "by_kind": by_kind,
+        "storage_io_fingerprint": (schedule_summary or {}).get("storage_io_fingerprint"),
+        "mlperf_metrics": {
+            "aggregate_read_bw_gbps": round(read_bw_gbps, 4),
+            "aggregate_write_bw_gbps": round(write_bw_gbps, 4),
+            "read_p95_ms": load_p95_ms,
+            "write_p95_ms": store_p95_ms,
+            "storage_throughput_tokens_per_s": tok_per_s,
+            "total_bytes_read": bytes_read,
+            "total_bytes_written": bytes_written,
+            "elapsed_s": round(elapsed_s, 4),
+        },
+    }

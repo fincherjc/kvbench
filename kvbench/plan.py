@@ -61,6 +61,7 @@ AST_VERSION = "0.36"
 SEED_KEY = "kvbenchseed"
 BOOT_NS = 50_000_000          # gap so the order log exists before the lanes start
 TIERS = ("local", "shared")
+STORE_LANES = 1              # one write worker lane: writes stay serialized, as on the single write lane before
 
 
 # ---------------------------------------------------------------- schedule input
@@ -153,10 +154,111 @@ def _resolve_curve(meta, path=None):
         return None
 
 
+def _submit_stores(body) -> int:
+    """Wrap the body of every store group (measure store_<tier>) in a submit to the `store` workers."""
+    n = 0
+    for st in body:
+        k = next(iter(st))
+        if k == "group" and str(st[k].get("measure", "")).startswith("store_"):
+            st[k]["body"] = [{"submit": {"workers": "store", "body": st[k]["body"]}}]
+            n += 1
+        elif k == "group":
+            n += _submit_stores(st[k]["body"])
+        elif k == "parallel":
+            n += _submit_stores(st[k]["body"])
+        elif k == "cond":
+            n += _submit_stores(st[k].get("then", []))
+            n += _submit_stores(st[k].get("else", []))
+    return n
+
+
+def _max_store_writes(body) -> int:
+    best = 0
+    for st in body:
+        k = next(iter(st))
+        if k == "group" and str(st[k].get("measure", "")).startswith("store_"):
+            best = max(best, json.dumps(st[k]["body"]).count('"write"'))
+        elif k in ("group", "parallel"):
+            best = max(best, _max_store_writes(st[k]["body"]))
+        elif k == "cond":
+            best = max(best, _max_store_writes(st[k].get("then", [])), _max_store_writes(st[k].get("else", [])))
+    return best
+
+
+def _rename_bindings(o, prefix: str, indices: set):
+    """Prefix every let/group name, binding ref and lane index so merged node bodies bind unique names (V38)."""
+    if isinstance(o, dict):
+        out = {}
+        for k, v in o.items():
+            if k in ("let", "group") and isinstance(v, dict):
+                v = dict(v, name=prefix + v["name"])
+            if k in ("parallel", "loop") and isinstance(v, dict) and "index" in v:
+                v = dict(v, index=prefix + v["index"])
+            if k == "ref" and isinstance(v, str):
+                v = prefix + v
+            if k == "index" and isinstance(v, str) and v in indices:
+                v = prefix + v
+            out[k] = _rename_bindings(v, prefix, indices)
+        return out
+    if isinstance(o, list):
+        return [_rename_bindings(x, prefix, indices) for x in o]
+    return o
+
+
+def _lane_indices(o, out: set):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k in ("parallel", "loop") and isinstance(v, dict) and "index" in v:
+                out.add(v["index"])
+            _lane_indices(v, out)
+    elif isinstance(o, list):
+        for x in o:
+            _lane_indices(x, out)
+    return out
+
+
+def merge_fleet(plan_prefixes: list, out) -> dict:
+    """One aeiou abstract for P physical clients run as aeiou ranks (--ranks P --rank i).
+
+    Client i is actor instance i of a `client` template with count P; aeiou places instance i on
+    rank i, and its body is that client's own compiled plan. All ranks run the same abstract, so
+    aeiou's coordinator start gate releases them together, and only rank 0 prepares (cleans) the
+    namespace roots: no client empties the shared tier under another.
+    Writes <out>.ast.json and <out>.fleet.json (each client's plan file).
+    """
+    out = Path(out)
+    asts, plans = [], []
+    for p in plan_prefixes:
+        p = Path(p)
+        pj = p.with_name(p.name + ".plan.json")
+        plan = json.loads(pj.read_text())
+        asts.append(json.loads((pj.parent / plan["ast"]).read_text()))
+        plans.append(str(pj))
+    base = asts[0]
+    for a in asts[1:]:
+        if a["namespaces"] != base["namespaces"]:
+            raise SystemExit("fleet plans declare different namespaces")
+    idx = set()
+    for a in asts:
+        _lane_indices(a, idx)
+    body = []
+    for i, a in enumerate(asts):
+        b = _rename_bindings(a["actors"]["client"]["body"], f"n{i}_", idx)
+        body.append({"cond": {"if": {"eq": [{"actor": "id"}, i]}, "then": b}})
+    fleet = dict(base, actors={"client": {"count": len(asts), "body": body}})
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ast_path = out.with_name(out.name + ".ast.json")
+    ast_path.write_text(json.dumps(fleet, separators=(",", ":")) + "\n")
+    info = {"ast": ast_path.name, "clients": len(asts), "plans": plans}
+    out.with_name(out.name + ".fleet.json").write_text(json.dumps(info, indent=1) + "\n")
+    return info
+
+
 # ---------------------------------------------------------------- compile
 def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="posix", run_id="kvbench",
                      speedup=1.0, object_bytes=None, read_lanes=4, read_only=False, lookups=True, write_style="native",
-                     shards=None, mode="replay", prefill_path=None, duration_s=None, max_events=None):
+                     shards=None, mode="replay", prefill_path=None, duration_s=None, max_events=None,
+                     staging_bytes=None, store_lanes=STORE_LANES):
     """Compile a schedule into <out>.ast.json + <out>.plan.json. mode: replay | cleanup | prepopulate."""
     out = Path(out)
     meta, recs, summary = load_schedule(schedule_dir, node)
@@ -318,8 +420,23 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
     else:
         tl_body = boot
 
+    timeline = {"name": "kv", "order": "run", "body": tl_body}
+    staging = None
+    if mode == "replay" and not read_only and ops["put"] > 0:
+        # write staging (M3): every store group is submitted to the `store` workers, whose staging
+        # holds the bytes of submitted writes until they complete. Past `staging` bytes aeiou records
+        # a would-be drop. Default capacity: the node's simulated DRAM KV tier (the host buffer the
+        # writes are staged from), at least one object.
+        dram_bytes = int(float((meta.get("topology") or {}).get("dram_kv_gib_per_vnode")
+                               or meta.get("dram_kv_gib") or 0) * (1 << 30))
+        # at least the largest single store submission (plus one object of slack), or that one
+        # store alone would be a would-be drop
+        staging = (int(staging_bytes) if staging_bytes
+                   else max(obj_bytes * (_max_store_writes(tl_body) + 1), dram_bytes))
+        n_sub = _submit_stores(tl_body)
+        timeline["workers"] = [{"name": "store", "lanes": int(store_lanes), "staging": staging}]
     ast = {"ast": AST_VERSION, "name": f"kvbench_{run_id}", "namespaces": namespaces,
-           "actors": {"client": {"count": 1, "body": [{"timeline": {"name": "kv", "order": "run", "body": tl_body}}]}}}
+           "actors": {"client": {"count": 1, "body": [{"timeline": timeline}]}}}
     out.parent.mkdir(parents=True, exist_ok=True)
     ast_path = out.with_suffix(".ast.json") if out.suffix != ".json" else out
     ast_path.write_text(json.dumps(ast, separators=(",", ":")) + "\n")
@@ -336,6 +453,7 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
                                           "hosts", "hbm_kv_gib", "dram_kv_gib", "object_bytes", "trace",
                                           "scored_window_s", "topology")},
         "storage_io_fingerprint": (summary.get("storage_io_fingerprint") or {}).get("sha256"),
+        "staging_bytes": staging, "store_lanes": int(store_lanes) if staging else None,
     }
     plan_path = ast_path.with_name(ast_path.name.replace(".ast.json", ".plan.json"))
     plan_path.write_text(json.dumps(plan, separators=(",", ":")) + "\n")
@@ -345,8 +463,13 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    fl = sub.add_parser("fleet", help="merge per-client plans into one abstract run as aeiou ranks")
+    fl.add_argument("--out", required=True, help="fleet prefix: writes PREFIX.ast.json and PREFIX.fleet.json")
+    fl.add_argument("plans", nargs="+", help="per-client plan prefixes, in node order")
     for name in ("compile", "cleanup", "prepopulate"):
         c = sub.add_parser(name)
+        c.add_argument("--staging-bytes", type=int, default=None,
+                       help="write-staging capacity for M3 (default: the node's DRAM KV tier, at least one object)")
         c.add_argument("--schedule", required=True)
         c.add_argument("--out", required=True, help="plan prefix: writes PREFIX.ast.json and PREFIX.plan.json")
         c.add_argument("--node", type=int, default=None, help="only nodeN.jsonl (one physical client host)")
@@ -364,11 +487,14 @@ def main(argv=None):
         c.add_argument("--max-events", type=int, default=None, help="smoke tests: keep only the first N object ops")
         c.add_argument("--duration", type=float, default=None, help="stop after this many seconds of run time")
     a = ap.parse_args(argv)
+    if a.cmd == "fleet":
+        print(json.dumps(merge_fleet(a.plans, a.out), indent=1))
+        return 0
     p = compile_schedule(a.schedule, a.out, node=a.node, tier=a.tier, protocol=a.protocol, run_id=a.run_id,
                          speedup=a.speedup, object_bytes=a.object_bytes, read_only=a.read_only,
                          lookups=not a.no_lookups, write_style=a.write_style, shards=a.shards_per_block, read_lanes=a.read_lanes,
                          mode="replay" if a.cmd == "compile" else a.cmd, prefill_path=a.prefill, max_events=a.max_events,
-                         duration_s=a.duration)
+                         duration_s=a.duration, staging_bytes=a.staging_bytes)
     print(json.dumps({k: p[k] for k in ("mode", "ast", "tiers", "ops", "lanes", "shards_per_block",
                                        "storage_io_fingerprint")}, indent=1))
     return 0

@@ -11,6 +11,5 @@
     "Blackwell Ultra"
   ],
   "host_dram_gib_per_8gpu": 2048.0,
-  "host_dram_reference": "DGX B300: 2 TB default system memory (up to 4 TB)",
-  "dram_kv_gib_per_8gpu": 1024.0
+  "host_dram_reference": "DGX B300: 2 TB default system memory (up to 4 TB)"
 }

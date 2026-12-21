@@ -30,9 +30,8 @@ trace -> schedule.py (node*.jsonl + summary.json)
       -> analyze.py / score.py / report.py (M1-M5, INVALID vs FAIL, MLPerf-style headline metrics)
 ```
 
-Simulated DRAM per node defaults to the GPU profile's expected platform DRAM KV tier
-(`dram_kv_gib_per_8gpu` x GPUs per node / 8): 1024 GiB per 8-GPU node on H100, H100-NVL, H200,
-B200, B300, A100-80 and MI300X; 960 GiB on GB200; 512 GiB on A100-40 and MI250X; 1920 GiB on GH200
+Simulated DRAM per node defaults to the SGLang standard of 2x the GPU KV pool, clipped at the
+platform's physical host DRAM: `min(2 x GPU KV pool, host_dram_gib_per_8gpu x GPUs per node / 8)`
 (see `gpuprofiles/README.md`). `--dram-kv-gib` is the only override.
 Simulated DRAM is metadata only and never depends on physical client RAM.
 

@@ -64,13 +64,22 @@ all_hosts() {
   wait
 }
 
-# run_all SCHED OUTDIR [runner.py host args...]
+# run_all SCHED OUTDIR [runner.py host args...] [fleet args: --ranks R --fleet-ast FILE --coordinator H:P --no-clean]
 # Copies node i's schedule to host i; each host compiles its slice into an aeiou plan (plan.py)
 # and runs it with aeiou (runner.py host). Results are collected into OUTDIR/node<i>/.
+#
+# Several clients (HOSTS > 1): the clients run as ranks of one aeiou run of a fleet abstract
+# (plan.py fleet) through aeiou's coordinator, which releases every rank at one start gate, and
+# only rank 0 prepares the namespace roots. Before the clients start, the shared tier is emptied
+# once from host 0 (never for --read-only, which reads what prepopulate wrote) and each client's
+# own local tier is emptied on that client. The results directory (KVBENCH_RESULTS, default
+# /dev/shm/kvbench-results) must be on a filesystem every client shares, apart from the data.
+host_args_have() { local x=$1; shift; for a in "$@"; do [[ "$a" == "$x" ]] && return 0; done; return 1; }
+
 run_all() {
   local sched=$1 out=$2; shift 2
   check_sched "$sched"
-  local i=0 h
+  local i=0 h n=${#HOSTS[@]}
   mkdir -p "$out"
   realpath "$sched" > "$out/sched_dir"
   for h in "${HOSTS[@]}"; do
@@ -78,11 +87,50 @@ run_all() {
     copy_to "$h" "$sched/summary.json" "sched_summary.json"
     i=$((i + 1))
   done
+  local fleet="" clean_shared=1
+  host_args_have --read-only "$@" && clean_shared=0
+  if (( n > 1 )); then
+    i=0
+    for h in "${HOSTS[@]}"; do
+      on_host "$h" "rm -rf logs/fleet && mkdir -p logs/fleet"
+      for ((j = 0; j < n; j++)); do
+        on_host "$h" "mkdir -p logs/fleetsched$j && cp sched_node$j.jsonl logs/fleetsched$j/node$j.jsonl && cp sched_summary.json logs/fleetsched$j/summary.json"
+      done
+    done
+    # every host builds the same per-client plans and the same fleet abstract
+    local plan_args="" a prev=""
+    for a in "$@"; do
+      case "$prev" in --run-id|--speedup|--read-lanes|--shards-per-block|--max-events|--duration|--prefill|--write-style|--tier) plan_args+=" $prev $(printf '%q' "$a")";; esac
+      [[ "$a" == --read-only || "$a" == --no-puts ]] && plan_args+=" --read-only"
+      prev=$a
+    done
+    local mode=compile
+    case " $* " in *" --mode cleanup "*) mode=cleanup;; *" --mode prepopulate "*) mode=prepopulate;; esac
+    for h in "${HOSTS[@]}"; do
+      on_host "$h" "proto=posix; [[ \$($(target_env) $PY -c 'import os,targets; n=os.environ.get(\"SHARED_TARGET\"); print(targets.load(n)[\"BACKEND\"] if n else \"fs\")') == fs ]] || proto=s3;
+        for ((j = 0; j < $n; j++)); do $PY plan.py $mode --schedule logs/fleetsched\$j --node \$j --out logs/fleet/p\$j --protocol \$proto $plan_args > /dev/null; done;
+        $PY plan.py fleet --out logs/fleet/fleet \$(for ((j = 0; j < $n; j++)); do printf 'logs/fleet/p%s ' \$j; done) > /dev/null"
+    done
+    local port=${KVBENCH_COORD_PORT:-$((20000 + RANDOM % 20000))}
+    local coord=${KVBENCH_COORDINATOR:-${HOSTS[0]}:$port}
+    [[ "${LOCAL:-0}" == "1" ]] && coord=127.0.0.1:$port
+    fleet="--ranks $n --fleet-ast logs/fleet/fleet.ast.json --coordinator $coord"
+    # read-only: keep what prepopulate wrote (rank 0 would otherwise empty the shared tier)
+    (( clean_shared )) || fleet+=" --no-clean"
+    # each client's own local tier: only rank 0's roots are prepared by aeiou
+    if [[ "$mode" != cleanup ]]; then
+      for h in "${HOSTS[@]}"; do
+        on_host "$h" "$(target_env) $PY runner.py clean --tier local" > /dev/null 2>&1 || true
+      done
+    fi
+  fi
   i=0
   for h in "${HOSTS[@]}"; do
+    local rankargs=""
+    [[ -n "$fleet" ]] && rankargs="$fleet --rank $i"
     on_host "$h" "rm -rf logs/node$i && mkdir -p logs/sched$i && cp sched_node$i.jsonl logs/sched$i/node$i.jsonl && \
       cp sched_summary.json logs/sched$i/summary.json && \
-      $(target_env) $PY runner.py host --schedule logs/sched$i --node $i --out logs/node$i $(printf '%q ' "$@")" \
+      $(target_env) $PY runner.py host --schedule logs/sched$i --node $i --out logs/node$i $(printf '%q ' "$@") $rankargs" \
       > "$out/console_node$i.log" 2>&1 &
     i=$((i + 1))
   done

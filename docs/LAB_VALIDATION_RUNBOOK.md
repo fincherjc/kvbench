@@ -71,7 +71,7 @@ Inspect `ceiling.json` and `headroom_node0.json`: confirm `headroom_passed: true
 
 ## 3. Building Client-Shape-Invariant Schedules
 
-Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to the GPU profile's expected platform DRAM KV tier, `dram_kv_gib_per_8gpu` x GPUs per node / 8 (1024 GiB per 8-GPU H100/H200/B200/MI300X node; 960 GiB on GB200). `--dram-kv-gib` overrides it. It is metadata only and never depends on physical client RAM, so the client shape never changes the simulated cache. `--nodes P` sets how many physical clients execute the V virtual nodes:
+Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to the SGLang standard of 2x the GPU KV pool, clipped at the platform's physical host DRAM: `min(2 x GPU KV pool, host_dram_gib_per_8gpu x GPUs per node / 8)`. `--dram-kv-gib` overrides it. It is metadata only and never depends on physical client RAM, so the client shape never changes the simulated cache. `--nodes P` sets how many physical clients execute the V virtual nodes:
 
 ```bash
 # Example A: 2 physical clients, V=6 virtual nodes, default DRAM

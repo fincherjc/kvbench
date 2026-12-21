@@ -32,6 +32,7 @@ import runner  # noqa: E402
 import headroom  # noqa: E402
 import schedule  # noqa: E402
 import score  # noqa: E402
+import targets  # noqa: E402
 
 MINI = HERE / "mini_trace.jsonl.gz"
 MINIO_BIN = Path.home() / ".local" / "aeiou-tools" / "minio"
@@ -361,6 +362,8 @@ class TestPhase3E2E(unittest.TestCase):
                 "store": {"count": 100, "p95_ms": 80.0},
             },
             "staging": {"total_would_be_drops": 0, "workers": {}},
+            "timeline_lag": {"p50_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0},
+            "plan_ops": {"put": 100, "get": 200},
         }
         healthy_hr = {
             "cpu_busy_frac": {"p95": 0.25},
@@ -798,6 +801,362 @@ class TestPhase3E2E(unittest.TestCase):
         self.assertEqual(fps[0], fps[1])
         self.assertEqual(verdicts[0], verdicts[1])
         self.assertEqual(verdicts[0][0], "PASS")
+
+    # ------------------------------------------------------------------
+    # 13-16. Regression tests: multi-client shared tier, M2 lag, M3 staging, FS_DIRECT -> O_DIRECT
+    # ------------------------------------------------------------------
+    def test_13_two_clients_share_posix_tier_without_wiping(self) -> None:
+        """Two physical clients on one shared POSIX directory, run as aeiou ranks of one fleet
+        abstract: neither empties the shared tier under the other, cross-client reads succeed,
+        and both clients score."""
+        import threading
+        sched_dir = self.tmp / "sched_mc"
+        summary = _build_schedule(sched_dir, nodes=2, vnodes=2, dram_kv_gib=0.001, tiers="shared")
+        prefixes = []
+        for n in (0, 1):
+            pfx = self.tmp / f"mc_p{n}"
+            plan.compile_schedule(sched_dir, pfx, node=n, protocol="posix", run_id="mc", speedup=20.0,
+                                  object_bytes=65536, shards=1)
+            prefixes.append(pfx)
+        fleet = self.tmp / "mc_fleet"
+        self.assertEqual(plan.merge_fleet(prefixes, fleet)["clients"], 2)
+        fleet_ast = fleet.with_name("mc_fleet.ast.json")
+
+        gets, puts = [set(), set()], [set(), set()]
+        for n in (0, 1):
+            for line in (sched_dir / f"node{n}.jsonl").read_text().splitlines()[1:]:
+                r = json.loads(line)
+                gets[n] |= set(r.get("get_shared", []))
+                for _, bs in r.get("put_shared", []):
+                    puts[n] |= set(bs)
+        cross = len(gets[1] & (puts[0] - puts[1])) + len(gets[0] & (puts[1] - puts[0]))
+        self.assertGreater(cross, 0, "schedule must have cross-client reads")
+
+        shared = self.tmp / "mc_shared"
+        shared.mkdir()
+        port = _free_port()
+        results = {}
+
+        def go(n):
+            try:
+                results[n] = runner.run_plan(
+                    prefixes[n], self.tmp / f"mc_out{n}", self.res_tmp / "mc", root=self.tmp / f"mc_root{n}",
+                    endpoints=[f"kv_shared={shared}"], aeiou_bin=str(AEIOU_BIN),
+                    ranks=2, rank=n, coordinator=f"127.0.0.1:{port}", fleet_ast=fleet_ast)
+            except Exception as e:  # noqa: BLE001
+                results[n] = e
+
+        th = [threading.Thread(target=go, args=(0,))]
+        th[0].start()
+        time.sleep(0.5)
+        th.append(threading.Thread(target=go, args=(1,)))
+        th[1].start()
+        for t in th:
+            t.join()
+        for n in (0, 1):
+            self.assertIsInstance(results[n], dict, f"client {n}: {results[n]}")
+        tels = [results[0], results[1]]
+        for n, t in enumerate(tels):
+            self.assertEqual((t["ranks"], t["rank"]), (2, n))
+            self.assertIn("--ranks", t["aeiou_cmd"])
+            self.assertGreater(t["bytes_read"], 0)
+            self.assertEqual(t["per_turn_gets"], {"unknown_open_answers": 0, "mismatched_paths": 0})
+            misses = sum(x["get_misses"] for x in t["turns"] if x.get("get_misses") is not None)
+            self.assertEqual(t["plan_ops"]["get"], t["by_kind"].get("read", 0) + misses)
+            self.assertLess(misses / t["plan_ops"]["get"], 0.01, f"client {n} misses {misses}")
+        files = [p for p in shared.rglob("*") if p.is_file() and p.name != ".aeiou-namespace.json"]
+        names = {p.name for p in files}
+        writes = sum(t["by_kind"].get("write", 0) for t in tels)
+        # both clients' objects survive (the two seed objects share one key)
+        self.assertGreaterEqual(len(files), writes - 1, f"files={len(files)} writes={writes}")
+        only0 = {f"mc_b{b}_s0.data" for b in puts[0] - puts[1]}
+        only1 = {f"mc_b{b}_s0.data" for b in puts[1] - puts[0]}
+        self.assertTrue(only0, "client 0 writes blocks of its own")
+        self.assertTrue(only0 <= names, f"client 0 objects missing: {sorted(only0 - names)[:5]}")
+        if only1:
+            self.assertTrue(only1 <= names, f"client 1 objects missing: {sorted(only1 - names)[:5]}")
+        scored = score.score_telemetry(tels, summary)
+        self.assertNotEqual(scored["verdict"], "INVALID", scored["why"])
+        self.assertIsNotNone(scored["gates_detail"]["M2"]["lag_p99_ms"])
+        print(f"\n[multi-client POSIX] cross-client read blocks={cross} files={len(files)} writes={writes} "
+              f"read0={tels[0]['bytes_read']} read1={tels[1]['bytes_read']} "
+              f"M4={scored['gates_detail']['M4']['raw_miss_frac']} verdict={scored['verdict']} ({scored['why']})")
+
+    def test_14_m2_lag_p99_from_aeiou_and_threshold_fails(self) -> None:
+        sched_dir, summary = self._both_tiers_schedule("sched_m2")
+        prefix = self.tmp / "m2"
+        plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id="m2", speedup=20.0,
+                              object_bytes=65536, shards=1)
+        data = self.tmp / "m2_data"
+        data.mkdir()
+        tel = runner.run_plan(prefix, self.tmp / "m2_out", self.res_tmp / "m2", root=self.tmp / "m2_root",
+                              endpoints=[f"kv_local={data}", f"kv_shared={data}"], aeiou_bin=str(AEIOU_BIN))
+        lag = json.loads((Path(tel["results_dir"]) / "report.json").read_text())["result"]["timeline"]["lag"]
+        self.assertIn("p99_ns", lag)
+        self.assertNotIn("p95_ns", lag)
+        self.assertIsNotNone(tel["timeline_lag"]["p99_ms"])
+        self.assertAlmostEqual(tel["timeline_lag"]["p99_ms"], lag["p99_ns"] / 1e6, places=3)
+        self.assertIsNotNone(tel["headroom"]["dispatch_lag_p99_ms"])
+        scored = score.score_aeiou_run(tel, schedule_summary=summary)
+        self.assertEqual(scored["gates_detail"]["M2"]["status"], "pass")
+        self.assertIsNotNone(scored["gates_detail"]["M2"]["lag_p99_ms"])
+        # lag p99 at 10% of elapsed -> keep-up 0.90 < 0.95 -> FAIL (M2)
+        late = json.loads(json.dumps(tel))
+        late["timeline_lag"]["p99_ms"] = late["elapsed_s"] * 1000 * 0.10
+        s2 = score.score_aeiou_run(late, schedule_summary=summary)
+        self.assertEqual(s2["gates_detail"]["M2"]["status"], "fail")
+        self.assertEqual(s2["verdict"], "FAIL")
+        self.assertIn("M2", s2["fail_reasons"])
+        # missing lag is never treated as zero lag
+        missing = json.loads(json.dumps(tel))
+        missing["timeline_lag"] = {"p95_ms": None, "max_ms": 0.0}
+        s3 = score.score_aeiou_run(missing, schedule_summary=summary)
+        self.assertEqual(s3["verdict"], "INVALID")
+        self.assertTrue(any("lag p99 missing" in r for r in s3["invalid_reasons"]), s3["invalid_reasons"])
+        print(f"\n[M2] lag p99 {tel['timeline_lag']['p99_ms']} ms, keepup {scored['gates_detail']['M2']['keepup']}")
+
+    def test_15_m3_staging_populated_and_overflow_fails(self) -> None:
+        sched_dir, summary = self._both_tiers_schedule("sched_m3")
+        data = self.tmp / "m3_data"
+        data.mkdir()
+        prefix = self.tmp / "m3"
+        man = plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id="m3", speedup=20.0,
+                                    object_bytes=65536, shards=1)
+        self.assertGreater(man["staging_bytes"], 0)
+        ast = json.loads(prefix.with_name("m3.ast.json").read_text())
+        self.assertEqual(ast["actors"]["client"]["body"][0]["timeline"]["workers"][0]["staging"], man["staging_bytes"])
+        tel = runner.run_plan(prefix, self.tmp / "m3_out", self.res_tmp / "m3", root=self.tmp / "m3_root",
+                              endpoints=[f"kv_local={data}", f"kv_shared={data}"], aeiou_bin=str(AEIOU_BIN))
+        self.assertIn("store", tel["staging"], "aeiou staging telemetry must be populated")
+        self.assertEqual(tel["staging"]["store"]["capacity_bytes"], man["staging_bytes"])
+        self.assertEqual(tel["staging_would_be_drops"], 0)
+        self.assertEqual(score.score_aeiou_run(tel, schedule_summary=summary)["verdict"], "PASS")
+
+        # staging smaller than one store submission: would-be drops, aeiou exits 1, kvbench scores M3 FAIL
+        small = self.tmp / "m3_small"
+        plan.compile_schedule(sched_dir, small, protocol="posix", run_id="m3s", speedup=20.0,
+                              object_bytes=65536, shards=1, staging_bytes=1024)
+        data2 = self.tmp / "m3_small_data"
+        data2.mkdir()
+        tel2 = runner.run_plan(small, self.tmp / "m3_small_out", self.res_tmp / "m3_small",
+                               root=self.tmp / "m3_small_root",
+                               endpoints=[f"kv_local={data2}", f"kv_shared={data2}"], aeiou_bin=str(AEIOU_BIN))
+        self.assertTrue(tel2["staging_overflow"])
+        self.assertGreater(tel2["staging_would_be_drops"], 0)
+        s2 = score.score_aeiou_run(tel2, schedule_summary=summary)
+        self.assertTrue(s2["validity"]["headroom"][0]["passed"])
+        self.assertEqual(s2["gates_detail"]["M3"]["status"], "fail")
+        self.assertEqual(s2["verdict"], "FAIL", s2["why"])
+        self.assertIn("M3", s2["fail_reasons"])
+        nost = json.loads(json.dumps(tel))
+        nost["staging"] = {}
+        nost["staging_would_be_drops"] = 0
+        self.assertEqual(score.score_aeiou_run(nost, schedule_summary=summary)["verdict"], "INVALID")
+        print(f"\n[M3] staging capacity {man['staging_bytes']} B peak {tel['staging']['store']['peak_bytes']} B; "
+              f"overflow drops={tel2['staging_would_be_drops']} verdict={s2['verdict']}")
+
+    def test_16_posix_fs_direct_uses_o_direct(self) -> None:
+        """FS_DIRECT=1 on a POSIX target reaches aeiou as --cache direct (O_DIRECT) and passes."""
+        sched_dir, summary = self._both_tiers_schedule("sched_direct")
+        local = self.tmp / "direct_local"
+        shared = self.tmp / "direct_nfs"
+        local.mkdir()
+        shared.mkdir()
+        tdir = self.tmp / "targets"
+        tdir.mkdir()
+        (tdir / "t-local.env").write_text(f"BACKEND=fs\nFS_ROOT={local}\nFS_DIRECT=1\n")
+        (tdir / "t-shared.env").write_text(f"BACKEND=fs\nFS_ROOT={shared}\nFS_DIRECT=1\n")
+        old_dir = targets.DIR
+        old_env = {k: os.environ.get(k) for k in ("LOCAL_TARGET", "SHARED_TARGET")}
+        try:
+            targets.DIR = str(tdir)
+            os.environ.update(LOCAL_TARGET="t-local", SHARED_TARGET="t-shared")
+            rc = runner.main(["host", "--schedule", str(sched_dir), "--node", "0",
+                              "--out", str(self.tmp / "direct_out"), "--run-id", "direct", "--speedup", "20",
+                              "--shards-per-block", "1", "--results-prefix", str(self.res_tmp / "direct")])
+        finally:
+            targets.DIR = old_dir
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(rc, 0)
+        tel = json.loads((self.tmp / "direct_out" / "telemetry.json").read_text())
+        self.assertEqual(tel["posix_cache"], "direct")
+        self.assertIn("--cache", tel["aeiou_cmd"])
+        self.assertEqual(tel["aeiou_cmd"][tel["aeiou_cmd"].index("--cache") + 1], "direct")
+        rep = json.loads((Path(tel["results_dir"]) / "report.json").read_text())
+        self.assertIn("direct", json.dumps(rep.get("cache", "")).lower())
+        self.assertGreater(tel["bytes_read"], 0)
+        scored = score.score_aeiou_run(tel, schedule_summary=summary)
+        self.assertEqual(scored["verdict"], "PASS", scored["why"])
+        print(f"\n[O_DIRECT] cache={rep.get('cache')} verdict={scored['verdict']}")
+
+
+# ----------------------------------------------------------------------
+# 17-19. Bug-sweep regressions: controller multi-client path (lib.sh run_all), unused targets /
+# mixed POSIX local + S3 shared, staging drops counted to the end of the replay
+# ----------------------------------------------------------------------
+def _sweep_schedule(out_dir: Path, nodes: int, tiers: str) -> None:
+    argv = [sys.executable, str(KV / "schedule.py"), "build", "--trace", str(MINI), "--out", str(out_dir),
+            "--model", "tiny-test", "--gpu", "H100", "--tp", "2", "--prefill-tps", "200000",
+            "--decode-tps", "2000", "--preset", "write-through", "--tiers", tiers, "--hbm-kv-gib", "0.005",
+            "--nodes", str(nodes), "--dram-kv-gib", "0.001", "--vnodes", str(max(nodes, 2)),
+            "--shared-cap-gib", "100", "--seed", "42"]
+    if tiers in ("local", "both"):
+        argv += ["--local-cap-gib", "100"]
+    subprocess.run(argv, check=True, stdout=subprocess.DEVNULL)
+
+
+class TestBugSweepRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="kvbench_sweep_", dir="/tmp"))
+        res_base = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path("/tmp")
+        self.res_tmp = Path(tempfile.mkdtemp(prefix="kvbench_sweep_res_", dir=str(res_base)))
+        # target files must live in kvbench/targets (runner.py host subprocesses read targets.DIR)
+        self.tdir = KV / "targets"
+        self._made = []
+
+    def tearDown(self) -> None:
+        for f in self._made:
+            f.unlink(missing_ok=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        shutil.rmtree(self.res_tmp, ignore_errors=True)
+
+    def _write_target(self, name: str, text: str) -> None:
+        f = self.tdir / f"{name}.env"
+        f.write_text(text)
+        self._made.append(f)
+
+    def _target_env(self, **targets_: str) -> dict:
+        env = dict(os.environ)
+        env["KVBENCH_RESULTS"] = str(self.res_tmp)
+        env.update(targets_)
+        return env
+
+    def test_17_controller_two_clients_posix_and_stale_shared_tier(self) -> None:
+        """lib.sh run_all with HOSTS > 1: fleet abstract + aeiou ranks, shared tier emptied once by
+        rank 0 (stale objects from an earlier run are gone), both clients read everything."""
+        sched = self.tmp / "sched2"
+        _sweep_schedule(sched, 2, "shared")
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        (shared / "stale_from_earlier_run.data").write_bytes(b"x" * 4096)
+        self._write_target("sweep-shared", f"BACKEND=fs\nFS_ROOT={shared}\nFS_DIRECT=1\n")
+        cluster = self.tmp / "cluster.env"
+        cluster.write_text("HOSTS=(a b)\nSHARED_TARGET=sweep-shared\n")
+        env = dict(os.environ, LOCAL="1", CLUSTER_ENV=str(cluster), KVBENCH_RESULTS=str(self.res_tmp))
+        p = subprocess.run(["bash", "-c", f'cd "{KV}" && source ./lib.sh && run_all "{sched}" "{self.tmp / "out"}" '
+                            "--speedup 20 --shards-per-block 1 --duration 5 --run-id sweepmc"],
+                           env=env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("unbound variable", p.stderr)
+        self.assertFalse((shared / "stale_from_earlier_run.data").exists(), "rank 0 must empty the shared tier once")
+        tels = []
+        for n in (0, 1):
+            tel = json.loads((self.tmp / "out" / f"node{n}" / "telemetry.json").read_text())
+            self.assertEqual((tel["ranks"], tel["rank"]), (2, n))
+            self.assertEqual(tel["posix_cache"], "direct")
+            misses = tel["plan_ops"]["get"] - tel["by_kind"].get("read", 0)
+            self.assertLess(misses / tel["plan_ops"]["get"], 0.01, f"client {n} misses {misses}")
+            tels.append(tel)
+        summary = json.loads((sched / "summary.json").read_text())
+        scored = score.score_telemetry(tels, summary)
+        self.assertEqual(scored["verdict"], "PASS", scored["why"])
+        print(f"\n[lib.sh 2 clients] verdict={scored['verdict']} reads={[t['by_kind'].get('read') for t in tels]}")
+
+    def test_18_unused_targets_and_mixed_posix_local_s3_shared(self) -> None:
+        """Endpoints/protocol flags only for the namespaces the plan declares; FS_DIRECT only from the
+        POSIX targets in use; local NVMe (POSIX) + shared S3 runs with compatible APIs."""
+        local = self.tmp / "local"
+        shared = self.tmp / "shared"
+        local.mkdir()
+        shared.mkdir()
+        self._write_target("sweep-local", f"BACKEND=fs\nFS_ROOT={local}\nFS_DIRECT=1\n")
+        self._write_target("sweep-shared", f"BACKEND=fs\nFS_ROOT={shared}\nFS_DIRECT=0\n")
+
+        def host(tag, sched, **tg):
+            env = self._target_env(**tg)
+            p = subprocess.run([sys.executable, str(KV / "runner.py"), "host", "--schedule", str(sched),
+                                "--node", "0", "--out", str(self.tmp / f"out_{tag}"), "--run-id", tag,
+                                "--speedup", "20", "--duration", "4", "--shards-per-block", "1",
+                                "--results-prefix", str(self.res_tmp / tag)],
+                               env=env, capture_output=True, text=True, timeout=600)
+            self.assertEqual(p.returncode, 0, p.stdout[-2000:] + p.stderr[-2000:])
+            return json.loads((self.tmp / f"out_{tag}" / "telemetry.json").read_text())
+
+        s_local = self.tmp / "sched_local"
+        _sweep_schedule(s_local, 1, "local")
+        tel = host("localonly", s_local, LOCAL_TARGET="sweep-local", SHARED_TARGET="sweep-shared")
+        eps = [c for c in tel["aeiou_cmd"] if c.startswith("kv_")]
+        self.assertEqual(eps, [f"kv_local={local}"])
+        self.assertEqual(tel["posix_cache"], "direct")
+
+        s_shared = self.tmp / "sched_shared"
+        _sweep_schedule(s_shared, 1, "shared")
+        tel = host("sharedonly", s_shared, LOCAL_TARGET="sweep-local", SHARED_TARGET="sweep-shared")
+        eps = [c for c in tel["aeiou_cmd"] if c.startswith("kv_")]
+        self.assertEqual(eps, [f"kv_shared={shared}"])
+        # the unused local target's FS_DIRECT=1 must not force O_DIRECT on the shared tier (FS_DIRECT=0)
+        self.assertEqual(tel["posix_cache"], "per-open")
+        self.assertNotIn("--cache", tel["aeiou_cmd"])
+
+        if not MINIO_BIN.is_file():
+            self.skipTest(f"missing MinIO binary at {MINIO_BIN}")
+        port = _free_port()
+        mproc = subprocess.Popen([str(MINIO_BIN), "server", str(self.tmp / "minio"), "--address", f"127.0.0.1:{port}"],
+                                 env=dict(os.environ, MINIO_ROOT_USER="minioadmin", MINIO_ROOT_PASSWORD="minioadminpass"),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            url = f"http://127.0.0.1:{port}"
+            for _ in range(60):
+                try:
+                    urllib.request.urlopen(f"{url}/minio/health/live", timeout=1)
+                    break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.5)
+            _sigv4_put_bucket(url, "kvbench", "minioadmin", "minioadminpass")
+            self._write_target("sweep-s3", f"BACKEND=s3\nS3_ENDPOINT={url}\n")
+            s_both = self.tmp / "sched_both"
+            _sweep_schedule(s_both, 1, "both")
+            tel = host("mixed", s_both, LOCAL_TARGET="sweep-local", SHARED_TARGET="sweep-s3",
+                       AWS_ACCESS_KEY_ID="minioadmin", AWS_SECRET_ACCESS_KEY="minioadminpass",
+                       AWS_REGION="us-east-1", AWS_ALLOW_HTTP="true")
+            cmd = tel["aeiou_cmd"]
+            self.assertEqual(cmd[cmd.index("--posix") + 1], "io_uring")
+            self.assertIn("--cache", cmd)
+            self.assertEqual(tel["posix_cache"], "direct")
+            self.assertGreater(tel["bytes_read"], 0)
+            self.assertTrue(any(local.rglob("*.data")), "local tier objects written on POSIX")
+        finally:
+            mproc.terminate()
+            mproc.wait()
+
+    def test_19_staging_drops_counted_over_the_whole_replay(self) -> None:
+        """aeiou stops at the first staging would-be drop by default; kvbench runs with
+        --on-certain-failure continue so every drop is counted and the replay completes."""
+        sched = self.tmp / "sched_m3"
+        _sweep_schedule(sched, 1, "shared")
+        prefix = self.tmp / "m3"
+        plan.compile_schedule(sched, prefix, protocol="posix", run_id="m3c", speedup=20.0,
+                              object_bytes=65536, shards=1, staging_bytes=1024)
+        data = self.tmp / "m3_data"
+        data.mkdir()
+        tel = runner.run_plan(prefix, self.tmp / "m3_out", self.res_tmp / "m3", root=self.tmp / "m3_root",
+                              endpoints=[f"kv_shared={data}"], aeiou_bin=str(AEIOU_BIN))
+        self.assertIn("--on-certain-failure", tel["aeiou_cmd"])
+        self.assertEqual(tel["aeiou_cmd"][tel["aeiou_cmd"].index("--on-certain-failure") + 1], "continue")
+        self.assertTrue(tel["staging_overflow"])
+        writes = tel["by_kind"].get("write", 0)
+        self.assertGreater(writes, 10)
+        self.assertGreater(tel["staging_would_be_drops"], 1)
+        summary = json.loads((sched / "summary.json").read_text())
+        s = score.score_aeiou_run(tel, schedule_summary=summary)
+        self.assertEqual(s["gates_detail"]["M3"]["status"], "fail")
+        self.assertEqual(s["verdict"], "FAIL", s["why"])
+        print(f"\n[M3 continue] writes={writes} drops={tel['staging_would_be_drops']} verdict={s['verdict']}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

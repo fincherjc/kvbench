@@ -5,7 +5,9 @@ Every gate is computed from aeiou's own results recorded in telemetry.json:
   M1  p5 of recompute_ms / hydration_ms over warm resume turns fetching >= 8192 tokens from storage
       (hydration = aeiou measured group h<rid>; recompute = prefill curve embedded in the plan).
       Fewer than 100 qualifying turns -> UNSCORED (does not fail the run).
-  M2  read keep-up: fraction of timeline ops dispatched on time (1 - late share), >= 0.95
+  M2  read keep-up: 1 - (aeiou timeline lag p99 / elapsed), >= 0.95. aeiou reports a lane's lag
+      (how far its issued ops trail their planned times) as p50, p99 and max; a missing lag is
+      never read as zero: the run is INVALID.
   M3  write absorption: aeiou staging would-be drops / writes <= 1%
   M4  read-after-write: planned GET/lookup objects answered ENOENT/404 / planned objects <= 1%
   M5  p95 hydration of warm resume turns fetching 8k-64k tokens <= 1000 ms
@@ -90,15 +92,24 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
     else:
         m5_status = "pass" if m5_p95 <= g["resume_budget_ms"] else "fail"
 
-    # ---- M2 keep-up from aeiou timeline lag (dispatch lateness of the lanes)
-    lags = [(tel.get("timeline_lag") or {}).get("p95_ms") or 0.0 for tel in tels]
+    # ---- M2 keep-up from aeiou timeline lag p99 (how far the lanes trail their planned times)
+    lag_p99 = [(tel.get("timeline_lag") or {}).get("p99_ms") for tel in tels]
+    for i, (tel, l) in enumerate(zip(tels, lag_p99)):
+        if l is None and tel.get("mode", "replay") == "replay":
+            invalid.append(f"client {i}: aeiou timeline lag p99 missing from telemetry (M2 cannot be scored)")
+    lags = [float(l) for l in lag_p99 if l is not None]
     elapsed = [max(float(tel.get("elapsed_s") or 0), 1e-9) for tel in tels]
-    keepup = min(1.0, min((1.0 - (l / 1000.0) / e for l, e in zip(lags, elapsed)), default=1.0))
+    keepup = min(1.0, min((1.0 - (l / 1000.0) / e for l, e in zip(lags, [e for e, l in zip(elapsed, lag_p99) if l is not None])),
+                         default=1.0))
     keepup = max(keepup, 0.0)
     m2_status = "pass" if keepup >= g["read_keepup_min"] else "fail"
 
     # ---- M3 staging drops
     drops = staging_drops_override if staging_drops_override is not None else sum(int(t.get("staging_would_be_drops") or 0) for t in tels)
+    for i, t in enumerate(tels):
+        if (t.get("plan_ops") or {}).get("put") and not t.get("staging") and staging_drops_override is None \
+                and t.get("mode", "replay") == "replay":
+            invalid.append(f"client {i}: plan has writes but aeiou reported no staging telemetry (M3 cannot be scored)")
     writes = sum(int((t.get("by_kind") or {}).get("write") or 0) for t in tels)
     drop_frac = drops / max(writes + drops, 1)
     m3_status = "pass" if drop_frac <= g["put_drop_max"] else "fail"
@@ -121,7 +132,9 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
         "M1": {"status": m1_status, "margin_p5": None if m1_p5 is None else round(m1_p5, 3), "n": len(margins),
                "margin_p50": None if not margins else round(pct(margins, 50), 3), "gate": g["margin_k"],
                "min_turns": g["margin_min_turns"]},
-        "M2": {"status": m2_status, "keepup": round(keepup, 4), "gate": g["read_keepup_min"]},
+        "M2": {"status": m2_status if all(l is not None for l in lag_p99) else "unscored",
+               "keepup": round(keepup, 4), "lag_p99_ms": max(lags) if lags else None,
+               "lag_metric": "aeiou timeline lag p99", "gate": g["read_keepup_min"]},
         "M3": {"status": m3_status, "would_be_drops": drops, "drop_frac": round(drop_frac, 6), "gate": g["put_drop_max"]},
         "M4": {"status": m4_status, "raw_miss_frac": round(raw, 6), "planned_gets": planned, "get_misses": misses,
                "gate": g["raw_miss_max"],
@@ -196,7 +209,9 @@ def score_aeiou_run(telemetry, **kw):
     summary = kw.pop("schedule_summary", None)
     telemetry = dict(telemetry)
     if "staging_would_be_drops" not in telemetry and isinstance(telemetry.get("staging"), dict):
-        telemetry["staging_would_be_drops"] = telemetry["staging"].get("total_would_be_drops", 0)
+        st = telemetry["staging"]
+        telemetry["staging_would_be_drops"] = st.get("total_would_be_drops", sum(
+            int(v.get("drops", 0) or 0) for v in st.values() if isinstance(v, dict)))
     allowed = {k: kw[k] for k in ("gates", "fs_separation_ok") if k in kw}
     if kw.get("headroom") is not None:
         allowed["headroom_override"] = kw["headroom"]

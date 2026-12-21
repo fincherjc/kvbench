@@ -6,9 +6,9 @@ P physical benchmark client hosts that execute it:
   HBM KV per virtual node    Hv  = GPU KV pool from the GPU profile (models.node_kv_capacity:
                                    HBM - weights - runtime reserve), unless --hbm-kv-gib overrides it
   host DRAM per virtual node Hs  = host_dram_gib_per_8gpu x (GPUs per virtual node / 8)
-  DRAM KV per virtual node   Dv  = dram_kv_gib_per_8gpu (GPU profile: the platform's expected
-                                   DRAM KV tier for an 8-GPU server) x (GPUs per virtual node / 8)
-                                   unless --dram-kv-gib overrides it
+  DRAM KV per virtual node   Dv  = min(2 x GPU KV pool Hv, Hs), the SGLang HiCache 2x standard
+                                   clipped at the platform's physical host DRAM, unless
+                                   --dram-kv-gib overrides it
   session -> virtual node    crc32(session) % V (sticky) or a seeded draw over V (random)
   virtual node -> physical host  --nodes P physical clients, placement v % P (or --placement map)
 
@@ -31,22 +31,32 @@ class TopologyError(SystemExit):
     pass
 
 
-def default_dram_kv(gpus_per_vnode: float, profile: dict) -> dict:
-    """The GPU profile's expected DRAM KV tier (dram_kv_gib_per_8gpu), scaled by GPUs per node / 8."""
-    if "dram_kv_gib_per_8gpu" not in profile:
-        raise TopologyError(f"GPU profile {profile.get('name')!r} has no dram_kv_gib_per_8gpu")
-    kv8 = float(profile["dram_kv_gib_per_8gpu"])
-    if kv8 < 0:
-        raise TopologyError(f"GPU profile {profile.get('name')!r}: dram_kv_gib_per_8gpu must be >= 0")
+DRAM_KV_POOL_MULT = 2.0   # SGLang HiCache default: host DRAM KV tier = 2 x the GPU KV pool
+
+
+def default_dram_kv(gpus_per_vnode: float, profile: dict, hbm_kv_gib: float) -> dict:
+    """DRAM KV per virtual node = min(2 x GPU KV pool, the platform's physical host DRAM).
+
+    The GPU KV pool is the node's simulated HBM KV (hbm_kv_gib). The clip at
+    host_dram_gib_per_8gpu x (GPUs per virtual node / 8) keeps the tier within the RAM the
+    server physically has."""
+    if "host_dram_gib_per_8gpu" not in profile:
+        raise TopologyError(f"GPU profile {profile.get('name')!r} has no host_dram_gib_per_8gpu")
     host8 = float(profile["host_dram_gib_per_8gpu"])
     scale = gpus_per_vnode / 8.0
+    host = host8 * scale
+    want = DRAM_KV_POOL_MULT * float(hbm_kv_gib)
+    dram = min(want, host)
+    src = (f"{DRAM_KV_POOL_MULT:g} x GPU KV pool {float(hbm_kv_gib):.3f} GiB = {want:.3f} GiB"
+           + (f", clipped at host DRAM {host8:g} GiB x ({gpus_per_vnode:g} GPUs per node / 8) = {host:.3f} GiB"
+              if want > host else f" (within host DRAM {host:.3f} GiB)"))
     return {
-        "dram_kv_gib_per_8gpu": kv8,
         "host_dram_gib_per_8gpu": host8,
-        "host_dram_gib_per_vnode": round(host8 * scale, 3),
-        "dram_kv_gib_per_vnode": round(kv8 * scale, 3),
-        "dram_source": (f"GPU profile {profile.get('name')} dram_kv_gib_per_8gpu {kv8:g} GiB x "
-                        f"({gpus_per_vnode:g} GPUs per node / 8)"),
+        "host_dram_gib_per_vnode": round(host, 3),
+        "hbm_kv_gib_per_vnode": round(float(hbm_kv_gib), 3),
+        "dram_kv_pool_mult": DRAM_KV_POOL_MULT,
+        "dram_kv_gib_per_vnode": round(dram, 3),
+        "dram_source": src,
     }
 
 

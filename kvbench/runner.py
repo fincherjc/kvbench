@@ -66,7 +66,8 @@ def _ms(ns) -> float | None:
 
 def run_aeiou(ast: Path, results_prefix: Path, *, endpoints: list[str], root: Path, s3_mode=None,
               object_direct_put=False, posix_mode=None, clean=True, drop_caches=False, aeiou_bin=None,
-              extra: list[str] | None = None, timeout_s=3600.0, log: Path | None = None) -> dict:
+              extra: list[str] | None = None, timeout_s=3600.0, log: Path | None = None,
+              cache_direct=False, ranks: int = 1, rank: int = 0, coordinator: str | None = None) -> dict:
     binary = find_aeiou_bin(aeiou_bin)
     root.mkdir(parents=True, exist_ok=True)
     results_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -79,8 +80,18 @@ def run_aeiou(ast: Path, results_prefix: Path, *, endpoints: list[str], root: Pa
         cmd.append("--no-drop-caches")
     if posix_mode:
         cmd += ["--posix", posix_mode]
+    if cache_direct:
+        cmd += ["--cache", "direct"]   # FS_DIRECT=1: O_DIRECT on every POSIX file open
+    if ranks and ranks > 1:
+        if not coordinator:
+            raise ValueError("--ranks above 1 needs --coordinator HOST:PORT")
+        cmd += ["--ranks", str(ranks), "--rank", str(rank), "--coordinator", coordinator]
     if s3_mode:
         cmd += ["--s3", s3_mode]
+    # aeiou stops a timeline at its first staging would-be drop by default, so the run would end
+    # early and report one drop. Continue to the end: every drop is counted and M3 scores the
+    # whole replay (the overflow still makes aeiou exit 1, which kvbench scores instead of aborting).
+    cmd += ["--on-certain-failure", "continue"]
     if object_direct_put:
         cmd.append("--object-direct-put")
     cmd += extra or []
@@ -93,11 +104,16 @@ def run_aeiou(ast: Path, results_prefix: Path, *, endpoints: list[str], root: Pa
         log.write_text(proc.stdout + proc.stderr)
     rdir = latest_results_dir(results_prefix)
     report = json.loads((rdir / "report.json").read_text()) if rdir and (rdir / "report.json").is_file() else None
-    lateness_invalid = proc.returncode != 0 and "lateness p99" in str(((report or {}).get("verdict") or {}).get("error"))
-    if proc.returncode != 0 and not (lateness_invalid and (report or {}).get("result")):
+    verr = str(((report or {}).get("verdict") or {}).get("error"))
+    lateness_invalid = proc.returncode != 0 and "lateness p99" in verr
+    # aeiou exits 1 when write staging overflowed (a would-be drop); the run itself completed and
+    # the report holds the staging telemetry, so kvbench scores it (M3 FAIL) instead of aborting
+    staging_invalid = proc.returncode != 0 and "would-be drop" in verr
+    if proc.returncode != 0 and not ((lateness_invalid or staging_invalid) and (report or {}).get("result")):
         err = ((report or {}).get("verdict") or {}).get("error")
         raise RuntimeError(f"aeiou run failed (rc={proc.returncode}, {err}):\n{proc.stdout}\n{proc.stderr}")
-    return {"lateness_invalid": lateness_invalid, "cmd": cmd, "wall_s": wall, "results_dir": rdir, "report": report or {}, "bin": str(binary)}
+    return {"lateness_invalid": lateness_invalid, "staging_invalid": staging_invalid, "rank": rank, "ranks": ranks,
+            "cmd": cmd, "wall_s": wall, "results_dir": rdir, "report": report or {}, "bin": str(binary)}
 
 
 # ---------------------------------------------------------------- per-turn GET answers
@@ -147,8 +163,10 @@ def planned_get_opens(ast: dict) -> list[tuple[int, str]]:
     return [(e[3], e[4]) for e in events]
 
 
-def read_answers(results_dir: Path) -> list[tuple[int, int, int, bool]] | None:
-    files = sorted((Path(results_dir) / "order").glob("*.answers")) if results_dir else []
+def read_answers(results_dir: Path, instance: int | None = None) -> list[tuple[int, int, int, bool]] | None:
+    """Answers of this client's actor instance (client.<i>.answers); every file when instance is None."""
+    pat = f"*.{instance}.answers" if instance is not None else "*.answers"
+    files = sorted((Path(results_dir) / "order").glob(pat)) if results_dir else []
     if not files:
         return None
     out = []
@@ -161,9 +179,9 @@ def read_answers(results_dir: Path) -> list[tuple[int, int, int, bool]] | None:
     return out
 
 
-def per_turn_gets(ast_path: Path, results_dir: Path) -> dict | None:
+def per_turn_gets(ast_path: Path, results_dir: Path, instance: int | None = None) -> dict | None:
     """Per turn: planned GET opens and GET opens aeiou answered present, from the answers file."""
-    answers = read_answers(results_dir)
+    answers = read_answers(results_dir, instance)
     if answers is None:
         return None
     planned = planned_get_opens(json.loads(Path(ast_path).read_text()))
@@ -198,11 +216,20 @@ def per_turn_gets(ast_path: Path, results_dir: Path) -> dict | None:
 
 def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoints: list[str], root: Path | None = None,
              s3_mode=None, object_direct_put=False, posix_mode=None, clean=True, drop_caches=False,
-             aeiou_bin=None, node=0, headroom_interval_s=0.5, nic_iface=None, timeout_s=3600.0) -> dict:
+             aeiou_bin=None, node=0, headroom_interval_s=0.5, nic_iface=None, timeout_s=3600.0,
+             cache_direct=False, ranks: int = 1, rank: int = 0, coordinator: str | None = None,
+             fleet_ast: Path | None = None) -> dict:
+    """Run one client's plan. With ranks > 1 the client is rank `rank` of an aeiou multi-rank run of
+    the fleet abstract `fleet_ast` (plan.py fleet); its own results are this host's part of the report."""
     plan_prefix = Path(plan_prefix)
     plan_path = plan_prefix.with_name(plan_prefix.name + ".plan.json")
     plan = json.loads(plan_path.read_text())
     ast = plan_path.parent / plan["ast"]
+    multi = bool(ranks and ranks > 1)
+    if multi:
+        if fleet_ast is None:
+            raise ValueError("ranks > 1 needs the fleet abstract (plan.py fleet)")
+        ast = Path(fleet_ast)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     results_prefix = Path(results_prefix)
@@ -224,14 +251,25 @@ def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoint
     run = run_aeiou(ast, results_prefix, endpoints=endpoints, root=root, s3_mode=s3_mode,
                     object_direct_put=object_direct_put, posix_mode=posix_mode, clean=clean,
                     drop_caches=drop_caches, aeiou_bin=aeiou_bin, timeout_s=timeout_s,
-                    log=out_dir / "aeiou_run.log")
+                    log=out_dir / "aeiou_run.log", cache_direct=cache_direct, ranks=ranks, rank=rank,
+                    coordinator=coordinator)
     hr = sampler.stop()
     report = run["report"]
+    # rank 0's report.json is the merged report of all ranks; its own part is "this_host".
+    # Every other rank writes its own rank-R.report.json in the shared run directory.
+    if multi and rank != 0:
+        own = Path(run["results_dir"]) / f"rank-{rank}.report.json" if run["results_dir"] else None
+        if own is None or not own.is_file():
+            raise RuntimeError(f"rank {rank}: missing {own}")
+        report = json.loads(own.read_text())
     res = report.get("result") or {}
+    if multi and rank == 0 and isinstance(report.get("this_host"), dict):
+        res = report["this_host"]
     tl = res.get("timeline") or {}
     groups = tl.get("groups") or {}
 
-    gets = per_turn_gets(ast, run["results_dir"]) if plan["mode"] == "replay" else None
+    node_ast = plan_path.parent / plan["ast"]
+    gets = per_turn_gets(node_ast, run["results_dir"], rank if multi else None) if plan["mode"] == "replay" else None
     turns = []
     for t in plan.get("turns", []):
         g = groups.get(f"h{t['rid']}")
@@ -248,21 +286,27 @@ def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoint
 
     lag = tl.get("lag") or {}
     late = tl.get("lateness") or {}
-    hr["dispatch_late_p95_ms"] = _ms(lag.get("p95_ns")) or 0.0
+    # aeiou reports timeline lag as p50_ns / p99_ns / max_ns (no p95); keep p99 and max
+    hr["dispatch_lag_p99_ms"] = _ms(lag.get("p99_ns"))
     (out_dir / f"headroom_node{node}.json").write_text(json.dumps(hr, indent=1) + "\n")
     staging = tl.get("staging") or {}
-    drops = sum(int(v.get("would_be_drops", 0) or 0) for v in staging.values() if isinstance(v, dict))
+    drops = sum(int(v.get("drops", v.get("would_be_drops", 0)) or 0) for v in staging.values() if isinstance(v, dict))
     elapsed = float(res.get("elapsed_ns") or 0) / 1e9 or run["wall_s"]
     tel = {
-        "executor": "aeiou", "aeiou_bin": run["bin"], "plan": str(plan_path), "mode": plan["mode"],
+        "executor": "aeiou", "aeiou_bin": run["bin"], "aeiou_cmd": run["cmd"], "plan": str(plan_path), "mode": plan["mode"],
         "results_dir": str(run["results_dir"]), "wall_s": round(run["wall_s"], 4), "elapsed_s": round(elapsed, 4),
         "fs_separation_ok": fs_ok, "fs_separation_issues": fs_issues,
         "object_direct_put": report.get("object_direct_put"), "object_copy_objects": report.get("object_copy_objects"),
         "s3_mode": s3_mode, "by_kind": res.get("by_kind"), "expected_errors": res.get("expected_errors"),
         "bytes_read": int(res.get("bytes_read") or 0), "bytes_written": int(res.get("bytes_written") or 0),
-        "timeline_lag": {"p95_ms": _ms(lag.get("p95_ns")), "max_ms": _ms(lag.get("max_ns"))},
+        "timeline_lag": {"lanes": lag.get("lanes"), "p50_ms": _ms(lag.get("p50_ns")),
+                         "p99_ms": _ms(lag.get("p99_ns")), "max_ms": _ms(lag.get("max_ns"))},
         "lateness": {"p95_ms": _ms(late.get("p95_ns")), "p99_ms": _ms(late.get("p99_ns")), "max_ms": _ms(late.get("max_ns"))},
-        "staging_would_be_drops": drops,
+        "staging": staging, "staging_would_be_drops": drops,
+        "staging_overflow": bool(run.get("staging_invalid")),
+        "staging_bytes": plan.get("staging_bytes"),
+        "posix_cache": "direct" if cache_direct else "per-open",
+        "ranks": ranks if multi else 1, "rank": rank if multi else 0,
         "store_groups": {k: {"count": v.get("count"), "p95_ms": _ms(v.get("p95_ns"))}
                          for k, v in groups.items() if k.startswith("store_")},
         "turns": turns,
@@ -315,10 +359,16 @@ def run_ceiling(out_dir: Path, results_prefix: Path, *, endpoint: str, protocol=
 
 
 # ---------------------------------------------------------------- one client host
+def _truthy(v) -> bool:
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def host_endpoints(run_id: str) -> tuple[list[str], dict, str]:
     """Endpoints and aeiou modes from SHARED_TARGET / LOCAL_TARGET (targets/*.env)."""
     import targets
     eps, env, proto = [], {}, "posix"
+    direct = False
+    fs_direct = {}
     shared = os.environ.get("SHARED_TARGET")
     local = os.environ.get("LOCAL_TARGET")
     s3_mode = None
@@ -329,6 +379,9 @@ def host_endpoints(run_id: str) -> tuple[list[str], dict, str]:
         backend = cfg.get("BACKEND")
         if backend == "fs":
             eps.append(f"kv_{tier}={cfg['FS_ROOT']}")
+            # --cache direct applies to every POSIX namespace of the run
+            fs_direct[f"kv_{tier}"] = _truthy(cfg.get("FS_DIRECT"))
+            direct = direct or _truthy(cfg.get("FS_DIRECT"))
         elif backend in ("s3", "s3rdma"):
             proto = "s3"
             bucket = cfg.get("S3_BUCKET") or os.environ.get("S3_BUCKET", "kvbench")
@@ -342,7 +395,45 @@ def host_endpoints(run_id: str) -> tuple[list[str], dict, str]:
                 env["CUFILE_ENV_PATH_JSON"] = cfg["CUFILE_ENV_PATH_JSON"]
         else:
             raise SystemExit(f"target {name}: BACKEND {backend!r} is not supported (fs | s3 | s3rdma)")
+    host_endpoints.direct = direct
+    host_endpoints.fs_direct = fs_direct
     return eps, env, (s3_mode or proto)
+
+
+def clean_targets(tier: str = "all") -> dict:
+    """Empty the POSIX roots (or S3 prefixes) of the configured targets. Used once per run by the
+    controller: the shared tier once, from one client, and each client's local tier on that client."""
+    import targets
+    out = {}
+    for t, name in (("shared", os.environ.get("SHARED_TARGET")), ("local", os.environ.get("LOCAL_TARGET"))):
+        if not name or tier not in ("all", t):
+            continue
+        cfg = targets.load(name)
+        if cfg.get("BACKEND") == "fs":
+            root = Path(cfg["FS_ROOT"])
+            n = 0
+            if root.is_dir():
+                for e in root.iterdir():
+                    if e.is_dir() and not e.is_symlink():
+                        shutil.rmtree(e)
+                    else:
+                        e.unlink()
+                    n += 1
+            root.mkdir(parents=True, exist_ok=True)
+            out[t] = {"root": str(root), "removed": n}
+        else:
+            out[t] = {"skipped": "object store: emptied by rank 0 with --clean-namespaces"}
+    return out
+
+
+def plan_namespaces(prefix: Path, fleet_ast: Path | None = None) -> dict:
+    """Namespaces of the abstract aeiou will run: {name: protocol}. The fleet abstract when given."""
+    prefix = Path(prefix)
+    plan_path = prefix.with_name(prefix.name + ".plan.json")
+    plan = json.loads(plan_path.read_text())
+    ast_path = Path(fleet_ast) if fleet_ast else plan_path.parent / plan["ast"]
+    ast = json.loads(ast_path.read_text())
+    return {name: ns.get("protocol", "posix") for name, ns in (ast.get("namespaces") or {}).items()}
 
 
 def run_host(a) -> dict:
@@ -350,6 +441,7 @@ def run_host(a) -> dict:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     eps, env, mode = host_endpoints(a.run_id)
+    fs_direct = dict(getattr(host_endpoints, "fs_direct", {}))
     os.environ.update(env)
     prefix = out / "plan"
     proto = "s3" if mode in ("async", "blocking", "rdma") else "posix"
@@ -358,10 +450,32 @@ def run_host(a) -> dict:
                                   mode=a.mode, prefill_path=a.prefill, duration_s=a.duration,
                                   shards=a.shards_per_block, max_events=a.max_events,
                                   read_lanes=a.read_lanes)
-    results = Path(a.results_prefix or (Path(os.environ.get("KVBENCH_RESULTS", "/dev/shm/kvbench-results")) / f"node{a.node}"))
+    ranks = int(a.ranks or 1)
+    multi = ranks > 1
+    base = Path(os.environ.get("KVBENCH_RESULTS", "/dev/shm/kvbench-results"))
+    # multi-rank runs share one results directory (aeiou checks it is shared by every rank)
+    results = Path(a.results_prefix or (base / ("fleet" if multi else f"node{a.node}")))
     results.parent.mkdir(parents=True, exist_ok=True)
-    tel = run_plan(prefix, out, results, endpoints=eps, s3_mode=mode if proto == "s3" else None,
-                   object_direct_put=proto == "s3", node=a.node, drop_caches=a.drop_caches)
+    fleet_ast = Path(a.fleet_ast) if a.fleet_ast else None
+    if multi and fleet_ast is None:
+        raise SystemExit("--ranks > 1 needs --fleet-ast (built by `plan.py fleet`)")
+    # Only the namespaces this plan declares get an endpoint or a protocol flag: aeiou refuses an
+    # --endpoint, --s3 or --cache for a name the abstract does not have (e.g. SHARED_TARGET set on a
+    # --tiers local schedule, or LOCAL_TARGET set on a shared-only schedule).
+    nss = plan_namespaces(prefix, fleet_ast if multi else None)
+    eps = [ep for ep in eps if ep.split("=", 1)[0] in nss]
+    has_posix = any(pr != "s3" for pr in nss.values())
+    # FS_DIRECT of the POSIX targets this plan actually uses (an unused target's FS_DIRECT does not count)
+    direct = any(v for ns, v in fs_direct.items() if ns in nss) or _truthy(os.environ.get("FS_DIRECT"))
+    has_s3 = any(pr == "s3" for pr in nss.values())
+    posix_mode = None
+    if has_posix and has_s3 and mode in ("async", "rdma"):
+        # a run with both protocols needs APIs of one kind: event-driven io_uring with async S3
+        posix_mode = "io_uring"
+    tel = run_plan(prefix, out, results, endpoints=eps, s3_mode=mode if has_s3 else None,
+                   object_direct_put=has_s3, node=a.node, drop_caches=a.drop_caches, posix_mode=posix_mode,
+                   clean=not a.no_clean, cache_direct=direct and has_posix,
+                   ranks=ranks, rank=int(a.rank or 0), coordinator=a.coordinator, fleet_ast=fleet_ast)
     tel["plan_summary"] = {k: p[k] for k in ("ops", "lanes", "tiers")}
     (out / "telemetry.json").write_text(json.dumps(tel, indent=1) + "\n")
     return tel
@@ -412,7 +526,17 @@ def main(argv=None) -> int:
     h.add_argument("--max-events", type=int)
     h.add_argument("--results-prefix")
     h.add_argument("--drop-caches", action="store_true")
+    h.add_argument("--no-clean", action="store_true", help="do not empty the namespace roots first")
+    h.add_argument("--ranks", type=int, default=1, help="physical clients in this run (aeiou --ranks)")
+    h.add_argument("--rank", type=int, default=0, help="this client's index (aeiou --rank)")
+    h.add_argument("--coordinator", help="HOST:PORT of rank 0's aeiou coordinator (ranks > 1)")
+    h.add_argument("--fleet-ast", help="fleet abstract from `plan.py fleet` (ranks > 1)")
+    c = sub.add_parser("clean", help="empty this host's target namespace roots once, before a run")
+    c.add_argument("--tier", default="all", choices=["all", "local", "shared"])
     a = ap.parse_args(argv)
+    if a.cmd == "clean":
+        print(json.dumps(clean_targets(a.tier)))
+        return 0
     if a.cmd == "host":
         tel = run_host(a)
         print(f"node{a.node} {a.mode} done: {tel['bytes_read']} B read, {tel['bytes_written']} B written, "

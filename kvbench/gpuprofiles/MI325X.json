@@ -9,6 +9,5 @@
     "Instinct MI325X"
   ],
   "host_dram_gib_per_8gpu": 2560.0,
-  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI325X recommended minimum system memory 2.5 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi325x.html); Supermicro AS-8126GS-TNMR 24 DIMMs up to 6 TB",
-  "dram_kv_gib_per_8gpu": 1280.0
+  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI325X recommended minimum system memory 2.5 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi325x.html); Supermicro AS-8126GS-TNMR 24 DIMMs up to 6 TB"
 }

@@ -66,11 +66,12 @@ Both promote shared hits into local. `--layer-groups N` splits each chunk into N
 
 The simulation runs over V virtual inference nodes (`--vnodes`), one GPU server each, independent
 of how many physical client hosts run the I/O. Simulated DRAM per virtual node defaults to
-the GPU profile's expected platform DRAM KV tier: `dram_kv_gib_per_8gpu` × GPUs per node / 8.
-Each profile stores the tier expected on that platform's 8-GPU server: 1,024 GiB on A100-80, H100,
-H100-NVL, H200, B200, B300 and MI300X; 960 GiB on GB200; 512 GiB on A100-40 and MI250X; 1,920 GiB on
-GH200; 1,280 GiB on MI325X; 1,536 GiB on MI350X and MI355X. The profile's `host_dram_gib_per_8gpu`
-is recorded for reference only. `--dram-kv-gib` is the only override and sets DRAM explicitly.
+the SGLang standard of 2× the GPU KV pool, clipped at the platform's physical host DRAM:
+`min(2 × GPU KV pool, host_dram_gib_per_8gpu × GPUs per node / 8)`. The GPU KV pool is the node's
+simulated HBM KV (HBM − weights − runtime reserve). Each profile stores the reference host DRAM of
+that platform's 8-GPU server: 2,048 GiB on A100-80, H100, H100-NVL, H200, B200, B300 and MI300X;
+1,920 GiB on GB200; 1,024 GiB on A100-40 and MI250X; 3,840 GiB on GH200; 2,560 GiB on MI325X;
+3,072 GiB on MI350X and MI355X. `--dram-kv-gib` is the only override and sets DRAM explicitly.
 Simulated DRAM is metadata only and never depends on physical client RAM, so small clients run the
 same GPU-server workload without warnings; HeadroomSampler watches real client headroom at runtime.
 Because routing and tier capacities are per virtual node,
@@ -144,7 +145,7 @@ All gates are computed from `telemetry.json`, which holds aeiou's report fields 
 
 | Gate | Question | Measure | Default bar |
 |---|---|---|---|
-| **M2 Read keep-up** | Do reads finish as fast as they are planned? | 1 − aeiou timeline lag p95 ÷ elapsed time | ≥ 0.95 |
+| **M2 Read keep-up** | Do reads finish as fast as they are planned? | 1 − aeiou timeline lag p99 ÷ elapsed time (a missing lag makes the run INVALID, never 0) | ≥ 0.95 |
 | **M3 Write absorption** | Does storage absorb new KV as fast as GPUs make it? | aeiou staging would-be drops ÷ writes | ≤ 1% |
 | **M4 Read-after-write** | Is written KV there when needed? | Planned GETs minus reads aeiou completed, ÷ planned GETs. Per turn: planned GET opens minus GET opens aeiou answered "present" (aeiou's answers file), with the number and fraction of turns with misses and the worst turn. | ≤ 1% |
 

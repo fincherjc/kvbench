@@ -286,13 +286,13 @@ class TestVirtualNodes(Fixtures):
         self.assertEqual((ta["vnodes"], tb["vnodes"]), (8, 8))
         self.assertEqual((ta["physical_hosts"], tb["physical_hosts"]), (2, 8))
         self.assertEqual((ma["nodes"], mb["nodes"]), (2, 8))
-        # simulated DRAM depends only on the GPU server: H100 TP2, dram_kv_gib_per_8gpu 1024 x 2/8 = 256
+        # simulated DRAM depends only on the GPU server: 2 x GPU KV pool 0.02 GiB = 0.04 GiB
         for t in (ta, tb):
             self.assertEqual(t["hbm_kv_gib_per_vnode"], 0.02)
             self.assertEqual(t["host_dram_gib_per_vnode"], 512.0)
-            self.assertEqual(t["dram_kv_gib_per_vnode"], 256.0)
+            self.assertEqual(t["dram_kv_gib_per_vnode"], 0.04)
             self.assertFalse([k for k in t if "client_ram" in k or "alpha" in k])
-        self.assertEqual(ma["dram_kv_gib"], 256.0)
+        self.assertEqual(sa["topology"]["dram_kv_gib_per_vnode"], 0.04)
         self.assertEqual(sa["records_per_host"], [sum(r["node"] == h for r in ra) for h in range(2)])
         return sa
 
@@ -353,8 +353,8 @@ class TestVirtualNodes(Fixtures):
         meta, _, _ = read_sched(out)
         hbm = node_kv_capacity("H100", "tiny-test", 2, 2)["hbm_kv_gib"]
         self.assertAlmostEqual(meta["hbm_kv_gib"], round(hbm, 1))
-        # default: H100 profile dram_kv_gib_per_8gpu 1024 x 2/8 GPUs per virtual node
-        self.assertEqual(meta["topology"]["dram_kv_gib_per_vnode"], 256.0)
+        # default: min(2 x GPU KV pool, H100 host DRAM 2048 x 2/8 GPUs per virtual node)
+        self.assertAlmostEqual(meta["topology"]["dram_kv_gib_per_vnode"], round(min(2 * hbm, 512.0), 3), places=3)
 
     def test_default_physical_hosts_is_one(self):
         out = self.tmp / "one"
@@ -377,16 +377,17 @@ class TestVirtualNodes(Fixtures):
 
 class TestTopologyHelpers(unittest.TestCase):
     def test_placement_and_dram(self):
-        dram = vnodes.default_dram_kv(8, {"name": "H100", "host_dram_gib_per_8gpu": 2048,
-                                          "dram_kv_gib_per_8gpu": 1024})
-        self.assertEqual(dram["dram_kv_gib_per_vnode"], 1024.0)
-        self.assertEqual(vnodes.default_dram_kv(2, {"host_dram_gib_per_8gpu": 2048,
-                                                    "dram_kv_gib_per_8gpu": 1024})["dram_kv_gib_per_vnode"], 256.0)
+        dram = vnodes.default_dram_kv(8, {"name": "H100", "host_dram_gib_per_8gpu": 2048}, 289.37)
+        self.assertEqual(dram["dram_kv_gib_per_vnode"], 578.74)
+        self.assertEqual(vnodes.default_dram_kv(2, {"host_dram_gib_per_8gpu": 2048}, 137.81)["dram_kv_gib_per_vnode"], 275.62)
+        # clipped at the platform's physical host DRAM
+        self.assertEqual(vnodes.default_dram_kv(8, {"host_dram_gib_per_8gpu": 2048}, 1500)["dram_kv_gib_per_vnode"], 2048.0)
+        self.assertEqual(vnodes.default_dram_kv(2, {"host_dram_gib_per_8gpu": 2048}, 400)["dram_kv_gib_per_vnode"], 512.0)
         t = vnodes.topology(8, 8, 289.37, dram)
         self.assertEqual(t["vnode_to_host"], list(range(8)))
         self.assertEqual(vnodes.topology(8, 2, 289.37, dram)["vnode_to_host"], [0, 1, 0, 1, 0, 1, 0, 1])
         self.assertEqual(vnodes.topology(8, None, 289.37, dram)["physical_hosts"], 1)
-        self.assertEqual(t["total_dram_kv_gib"], 8192.0)
+        self.assertEqual(t["total_dram_kv_gib"], 4629.92)
 
 
 class TestBackwardCompatibility(unittest.TestCase):

@@ -174,7 +174,7 @@ def build(a):
         place = list(range(a.nodes))
     cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
     hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
-    dram_info = vnodes.default_dram_kv(gpus_per_node, load_gpus()[gpu])
+    dram_info = vnodes.default_dram_kv(gpus_per_node, load_gpus()[gpu], hbm_gib)
     if a.dram_kv_gib is not None:
         dram_info.update(dram_kv_gib_per_vnode=a.dram_kv_gib, dram_source="--dram-kv-gib (explicit)")
     dram_gib = dram_info["dram_kv_gib_per_vnode"]
@@ -492,7 +492,7 @@ def main():
     b.add_argument("--gpus-per-node", type=float, default=None, help="GPUs per client (default TP)")
     b.add_argument("--hbm-kv-gib", type=float, default=None, help="HBM KV per client node (default from GPU)")
     b.add_argument("--dram-kv-gib", type=float, default=None,
-                   help="explicit DRAM KV per node (default: the GPU profile's dram_kv_gib_per_8gpu x GPUs per node / 8)")
+                   help="explicit DRAM KV per node (default: min(2 x GPU KV pool, host DRAM of the platform x GPUs per node / 8))")
     b.add_argument("--tiers", choices=["local", "shared", "both"], default="shared")
     b.add_argument("--local-cap-gib", type=float, default=None, help="local tier capacity per GPU server")
     b.add_argument("--shared-cap-gib", "--store-cap-gib", type=float, default=0,

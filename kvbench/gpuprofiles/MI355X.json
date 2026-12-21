@@ -9,6 +9,5 @@
     "Instinct MI355X"
   ],
   "host_dram_gib_per_8gpu": 3072.0,
-  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI355X minimum 3.0 TB system memory (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi355x.html); HPE ProLiant Compute XD685 24 DIMMs up to 3 TB",
-  "dram_kv_gib_per_8gpu": 1536.0
+  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI355X minimum 3.0 TB system memory (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi355x.html); HPE ProLiant Compute XD685 24 DIMMs up to 3 TB"
 }

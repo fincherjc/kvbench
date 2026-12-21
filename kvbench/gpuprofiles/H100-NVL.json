@@ -11,5 +11,5 @@
   ],
   "host_dram_gib_per_8gpu": 2048.0,
   "host_dram_reference": "HGX H100 NVL: 2 TB system memory",
-  "kv_dram_fraction": 0.5
+  "dram_kv_gib_per_8gpu": 1024.0
 }

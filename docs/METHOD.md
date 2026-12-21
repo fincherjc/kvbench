@@ -66,11 +66,11 @@ Both promote shared hits into local. `--layer-groups N` splits each chunk into N
 
 The simulation runs over V virtual inference nodes (`--vnodes`), one GPU server each, independent
 of how many physical client hosts run the I/O. Simulated DRAM per virtual node defaults to
-**min(2 × GPU KV pool, 0.5 × GPU server host DRAM)**. The GPU KV pool is HBM minus weights and
-runtime reserve; host DRAM comes from the GPU profile (`host_dram_gib_per_8gpu`, scaled by GPUs per
-node / 8; `kv_dram_fraction` 0.5). H100 TP8: mixtral-8x22b 578.8 GiB, dense-320k 843.2 GiB,
-mistral-small-24b 1,014.6 GiB; H200 and B200 cap at 1,024 GiB, 8-GPU GB200 at 960 GiB.
-`--dram-kv-mult` (default 2.0) sweeps the ratio; `--dram-kv-gib` sets DRAM explicitly.
+the GPU profile's expected platform DRAM KV tier: `dram_kv_gib_per_8gpu` × GPUs per node / 8.
+Each profile stores the tier expected on that platform's 8-GPU server: 1,024 GiB on A100-80, H100,
+H100-NVL, H200, B200, B300 and MI300X; 960 GiB on GB200; 512 GiB on A100-40 and MI250X; 1,920 GiB on
+GH200; 1,280 GiB on MI325X; 1,536 GiB on MI350X and MI355X. The profile's `host_dram_gib_per_8gpu`
+is recorded for reference only. `--dram-kv-gib` is the only override and sets DRAM explicitly.
 Simulated DRAM is metadata only and never depends on physical client RAM, so small clients run the
 same GPU-server workload without warnings; HeadroomSampler watches real client headroom at runtime.
 Because routing and tier capacities are per virtual node,

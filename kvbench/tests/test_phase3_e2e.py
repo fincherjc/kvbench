@@ -421,7 +421,7 @@ class TestPhase3E2E(unittest.TestCase):
         subprocess.run(argv, check=True, stdout=subprocess.DEVNULL)
         summary = json.loads((sched_dir / "summary.json").read_text())
         prefix = self.tmp / "turns"
-        manifest = plan.compile_schedule(sched_dir, prefix, run_id="turns", speedup=50.0,
+        manifest = plan.compile_schedule(sched_dir, prefix, run_id="turns", speedup=20.0,
                                          object_bytes=65536, shards=1)
         self.assertGreaterEqual(manifest["ops"]["get"], 1000)
         ast = json.loads(prefix.with_name("turns.ast.json").read_text())
@@ -602,6 +602,202 @@ class TestPhase3E2E(unittest.TestCase):
         print(f"\n[read lanes] POSIX overlap ms/max-in-flight: 1 lane {overlap[1]}, 4 lanes {overlap[4]}; "
               f"S3 4 lanes {s3_overlap}; S3 lateness p99 {tel['lateness']['p99_ms']} ms; verdict {scored['verdict']}")
 
+
+
+    # ------------------------------------------------------------------
+    # 8-12. POSIX / NFS as a first-class target alongside S3
+    # ------------------------------------------------------------------
+    def _both_tiers_schedule(self, name: str, nodes: int = 2) -> tuple[Path, dict]:
+        sched_dir = self.tmp / name
+        argv = [sys.executable, str(KV / "schedule.py"), "build", "--trace", str(MINI), "--out", str(sched_dir),
+                "--model", "tiny-test", "--gpu", "H100", "--tp", "2", "--prefill-tps", "200000",
+                "--decode-tps", "2000", "--preset", "write-through", "--tiers", "both", "--hbm-kv-gib", "0.005",
+                "--nodes", str(nodes), "--dram-kv-gib", "0.001", "--vnodes", "4", "--shared-cap-gib", "100",
+                "--local-cap-gib", "100", "--seed", "42"]
+        subprocess.run(argv, check=True, stdout=subprocess.DEVNULL)
+        return sched_dir, json.loads((sched_dir / "summary.json").read_text())
+
+    def test_08_posix_full_e2e_parity_with_s3(self) -> None:
+        """POSIX: ceiling probe, fs_separation, HeadroomSampler, sharded read lanes with verified
+        concurrent read overlap, direct per-turn M1/M4/M5 from aeiou, verdict PASS."""
+        sched_dir, summary = self._both_tiers_schedule("sched_posix_full")
+        prefix = self.tmp / "posix_full"
+        manifest = plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id="posix_full",
+                                         speedup=20.0, object_bytes=65536, shards=1)
+        self.assertEqual(manifest["read_lanes"], 4)
+        self.assertGreaterEqual(len(self._read_lanes(json.loads(prefix.with_name("posix_full.ast.json").read_text()))), 2)
+
+        data = self.tmp / "posix_full_data"
+        data.mkdir()
+        out = self.tmp / "posix_full_out"
+        tel = runner.run_plan(prefix, out, self.res_tmp / "posix_full", root=self.tmp / "posix_full_root",
+                              endpoints=[f"kv_local={data}", f"kv_shared={data}"], aeiou_bin=str(AEIOU_BIN),
+                              headroom_interval_s=0.1)
+        self.assertTrue(tel["fs_separation_ok"], tel["fs_separation_issues"])
+        hr = json.loads((out / "headroom_node0.json").read_text())
+        for k in ("cpu_busy_frac", "swap_pages", "dispatch_late_p95_ms"):
+            self.assertIn(k, hr)
+        self.assertEqual(tel["headroom"]["swap_pages"], hr["swap_pages"])
+        overlap = self._read_overlap_ms(tel["results_dir"])
+        self.assertGreaterEqual(overlap[1], 2, f"POSIX sharded read lanes must overlap: {overlap}")
+        self.assertGreater(overlap[0], 0.0)
+
+        scored = score.score_aeiou_run(tel, schedule_summary=summary)
+        g = scored["gates_detail"]
+        measured = [t for t in tel["turns"] if t["hydration_ms"] is not None]
+        self.assertEqual(len(measured), len(tel["turns"]))
+        self.assertGreaterEqual(g["M1"]["n"], 100)
+        self.assertEqual(g["M1"]["status"], "pass")
+        self.assertEqual(g["M5"]["status"], "pass")
+        self.assertEqual(g["M4"]["planned_gets"], manifest["ops"]["get"])
+        self.assertLess(g["M4"]["raw_miss_frac"], 0.01)
+        self.assertEqual(tel["per_turn_gets"], {"unknown_open_answers": 0, "mismatched_paths": 0})
+        with_gets = [t for t in tel["turns"] if t["planned_gets"] > 0]
+        self.assertEqual(sum(t["get_misses"] for t in with_gets), g["M4"]["get_misses"])
+        self.assertEqual(g["M4"]["per_turn"]["turns"], len(with_gets))
+        self.assertEqual(scored["verdict"], "PASS", scored["why"])
+
+        ceil_dir = self.tmp / "posix_full_ceil"
+        ceil_dir.mkdir()
+        ceil = runner.run_ceiling(self.tmp / "posix_full_ceil_out", self.res_tmp / "posix_full_ceil",
+                                  endpoint=str(ceil_dir), protocol="posix", object_bytes=65536, count=8, width=2,
+                                  root=self.tmp / "posix_full_ceil_root", aeiou_bin=str(AEIOU_BIN))
+        self.assertGreater(ceil["read_gbps"], 0)
+        self.assertGreater(ceil["write_gbps"], 0)
+        print(f"\n[POSIX full E2E] verdict={scored['verdict']} M4 miss={g['M4']['raw_miss_frac']:.5f} "
+              f"overlap ms/max-in-flight={overlap} ceiling r/w={ceil['read_gbps']}/{ceil['write_gbps']} Gbps")
+
+    def test_09_posix_split_tier_local_and_shared_dirs(self) -> None:
+        """Local NVMe + shared NFS/POSIX: kv_local and kv_shared on distinct directories."""
+        sched_dir, summary = self._both_tiers_schedule("sched_split")
+        prefix = self.tmp / "split"
+        manifest = plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id="split", speedup=20.0,
+                                         object_bytes=65536, shards=1)
+        self.assertEqual(manifest["tiers"], ["local", "shared"])
+        local = self.tmp / "nvme_local"
+        shared = self.tmp / "nfs_shared"
+        local.mkdir()
+        shared.mkdir()
+        self.assertNotEqual(local.resolve(), shared.resolve())
+        tel = runner.run_plan(prefix, self.tmp / "split_out", self.res_tmp / "split", root=self.tmp / "split_root",
+                              endpoints=[f"kv_local={local}", f"kv_shared={shared}"], aeiou_bin=str(AEIOU_BIN))
+        self.assertTrue(tel["fs_separation_ok"])
+        # aeiou keeps its namespace marker and the seed object in every namespace; ignore both
+        meta_files = {".aeiou-namespace.json", "split_kvbenchseed.data"}
+        lf = [p for p in local.rglob("*") if p.is_file() and p.name not in meta_files]
+        sf = [p for p in shared.rglob("*") if p.is_file() and p.name not in meta_files]
+        self.assertGreater(len(lf), 0, "local-tier objects must land in the local directory")
+        self.assertGreater(len(sf), 0, "shared-tier objects must land in the shared directory")
+        # local keys are v<vnode>_b<block>_s<shard>, shared keys b<block>_s<shard>
+        odd_l = [p.name for p in lf if not p.name.startswith("split_v")]
+        odd_s = [p.name for p in sf if not p.name.startswith("split_b")]
+        self.assertFalse(odd_l, odd_l[:10])
+        self.assertFalse(odd_s, odd_s[:10])
+        self.assertFalse([p for p in shared.rglob("split_v*")])
+        self.assertFalse([p for p in local.rglob("split_b*")])
+        scored = score.score_aeiou_run(tel, schedule_summary=summary)
+        self.assertEqual(scored["verdict"], "PASS", scored["why"])
+        print(f"\n[POSIX split tier] local files={len(lf)} shared files={len(sf)} verdict={scored['verdict']}")
+
+    def test_10_posix_target_envs_load_and_compile(self) -> None:
+        import targets
+        sched_dir, _ = self._both_tiers_schedule("sched_targets")
+        listed = subprocess.run([sys.executable, "targets.py"], cwd=KV, capture_output=True, text=True, check=True)
+        for name, kind, root in (("nfs-rdma", "shared", "/mnt/kv-nfs-rdma/kvbench"),
+                                 ("nfs-tcp", "shared", "/mnt/kv-nfs-tcp/kvbench"),
+                                 ("local-nvme", "local", "/mnt/nvme/kvbench")):
+            with self.subTest(target=name):
+                cfg = targets.load(name)
+                self.assertEqual(cfg["BACKEND"], "fs")
+                self.assertEqual(cfg["TIER_KIND"], kind)
+                self.assertEqual(cfg["FS_ROOT"], root)
+                self.assertEqual(cfg["TARGET"], name)
+                self.assertIn(name, listed.stdout)
+                desc = targets.describe(cfg)
+                self.assertEqual(desc["BACKEND"], "fs")
+                prefix = self.tmp / f"target_{name}"
+                r = subprocess.run([sys.executable, "plan.py", "compile", "--schedule", str(sched_dir), "--out",
+                                    str(prefix), "--protocol", "posix", "--speedup", "1", "--object-bytes",
+                                    "65536", "--shards-per-block", "1"], cwd=KV, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                man = json.loads(prefix.with_name(prefix.name + ".plan.json").read_text())
+                ast = json.loads(prefix.with_name(prefix.name + ".ast.json").read_text())
+                self.assertEqual(man["protocol"], "posix")
+                self.assertEqual(man["tiers"], ["local", "shared"])
+                self.assertGreater(man["ops"]["get"], 0)
+                self.assertGreater(man["ops"]["put"], 0)
+                self.assertTrue(all("protocol" not in ns for ns in ast["namespaces"].values()),
+                                "POSIX plans must not mark a namespace as s3")
+        self.assertIn("proto=rdma", targets.load("nfs-rdma")["MOUNT_OPTS"])
+        self.assertIn("proto=tcp", targets.load("nfs-tcp")["MOUNT_OPTS"])
+
+        # runner.host_endpoints resolves LOCAL_TARGET + SHARED_TARGET to the two POSIX tier roots
+        old = {k: os.environ.get(k) for k in ("LOCAL_TARGET", "SHARED_TARGET")}
+        try:
+            os.environ.update(LOCAL_TARGET="local-nvme", SHARED_TARGET="nfs-rdma")
+            eps, _, proto = runner.host_endpoints("t")
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(proto, "posix")
+        self.assertEqual(sorted(eps), ["kv_local=/mnt/nvme/kvbench", "kv_shared=/mnt/kv-nfs-rdma/kvbench"])
+
+    def test_11_posix_fs_separation_failure_is_invalid(self) -> None:
+        """Results on the same filesystem as the POSIX data: detected, refused by aeiou, INVALID."""
+        sched_dir = self.tmp / "sched_fssep"
+        summary = _build_schedule(sched_dir, nodes=2, vnodes=4, dram_kv_gib=0.001, tiers="shared")
+        prefix = self.tmp / "fssep"
+        plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id="fssep", speedup=20.0,
+                              object_bytes=65536, shards=1, max_events=1200)
+        data = self.tmp / "fssep_data"   # /tmp, same filesystem as the results prefix below
+        data.mkdir()
+        same_fs_results = self.tmp / "fssep_results"
+        same_fs_results.mkdir()
+        ok, issues = runner.check_fs_separation(same_fs_results, [data])
+        self.assertFalse(ok)
+        self.assertTrue(issues)
+        with self.assertRaises(RuntimeError) as cm:
+            runner.run_plan(prefix, self.tmp / "fssep_out", same_fs_results, root=self.tmp / "fssep_root",
+                            endpoints=[f"kv_shared={data}"], aeiou_bin=str(AEIOU_BIN))
+        self.assertIn("apart from the storage under test", str(cm.exception))
+
+        # the same plan with results on another filesystem runs, and scoring marks the recorded
+        # fs_separation failure INVALID
+        tel = runner.run_plan(prefix, self.tmp / "fssep_ok_out", self.res_tmp / "fssep_ok",
+                              root=self.tmp / "fssep_ok_root", endpoints=[f"kv_shared={data}"],
+                              aeiou_bin=str(AEIOU_BIN))
+        self.assertTrue(tel["fs_separation_ok"])
+        self.assertEqual(score.score_aeiou_run(tel, schedule_summary=summary)["verdict"], "PASS")
+        tel.update(fs_separation_ok=ok, fs_separation_issues=issues)
+        scored = score.score_aeiou_run(tel, schedule_summary=summary)
+        self.assertEqual(scored["verdict"], "INVALID")
+        self.assertTrue(any("filesystem" in r for r in scored["invalid_reasons"]), scored["invalid_reasons"])
+
+    def test_12_posix_shape_invariance_verdicts(self) -> None:
+        """P=2 vs P=8 physical clients for fixed V: identical POSIX I/O and identical PASS verdicts."""
+        verdicts, fps = [], []
+        for p in (2, 8):
+            sched_dir, summary = self._both_tiers_schedule(f"sched_shape_p{p}", nodes=p)
+            self.assertEqual(summary["topology"]["physical_hosts"], p)
+            fps.append(summary["storage_io_fingerprint"])
+            prefix = self.tmp / f"shape_p{p}"
+            plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id=f"shape_p{p}", speedup=20.0,
+                                  object_bytes=65536, shards=1)
+            data = self.tmp / f"shape_p{p}_data"
+            data.mkdir()
+            tel = runner.run_plan(prefix, self.tmp / f"shape_p{p}_out", self.res_tmp / f"shape_p{p}",
+                                  root=self.tmp / f"shape_p{p}_root", endpoints=[f"kv_local={data}", f"kv_shared={data}"],
+                                  aeiou_bin=str(AEIOU_BIN))
+            # executed reads may differ by a handful of timing-dependent misses; the planned I/O
+            # (plan_ops, storage fingerprint) and the verdict must not
+            verdicts.append((score.score_aeiou_run(tel, schedule_summary=summary)["verdict"],
+                             tel["plan_ops"], tel["bytes_written"], tel["storage_io_fingerprint"]))
+        self.assertEqual(fps[0], fps[1])
+        self.assertEqual(verdicts[0], verdicts[1])
+        self.assertEqual(verdicts[0][0], "PASS")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

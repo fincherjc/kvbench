@@ -174,7 +174,7 @@ def build(a):
         place = list(range(a.nodes))
     cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
     hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
-    dram_info = vnodes.default_dram_kv(hbm_gib, gpus_per_node, load_gpus()[gpu], a.dram_kv_mult)
+    dram_info = vnodes.default_dram_kv(gpus_per_node, load_gpus()[gpu])
     if a.dram_kv_gib is not None:
         dram_info.update(dram_kv_gib_per_vnode=a.dram_kv_gib, dram_source="--dram-kv-gib (explicit)")
     dram_gib = dram_info["dram_kv_gib_per_vnode"]
@@ -492,7 +492,7 @@ def main():
     b.add_argument("--gpus-per-node", type=float, default=None, help="GPUs per client (default TP)")
     b.add_argument("--hbm-kv-gib", type=float, default=None, help="HBM KV per client node (default from GPU)")
     b.add_argument("--dram-kv-gib", type=float, default=None,
-                   help="explicit DRAM KV per node (default min(2 x GPU KV pool, 0.5 x host DRAM))")
+                   help="explicit DRAM KV per node (default: the GPU profile's dram_kv_gib_per_8gpu x GPUs per node / 8)")
     b.add_argument("--tiers", choices=["local", "shared", "both"], default="shared")
     b.add_argument("--local-cap-gib", type=float, default=None, help="local tier capacity per GPU server")
     b.add_argument("--shared-cap-gib", "--store-cap-gib", type=float, default=0,
@@ -518,8 +518,6 @@ def main():
                    help="GPU server prefill tok/s (default from the prefill curve at 32k)")
     b.add_argument("--decode-tps", type=float, default=60)
     b.add_argument("--seed", type=int, default=1)
-    b.add_argument("--dram-kv-mult", type=float, default=vnodes.DEFAULT_DRAM_KV_MULT,
-                   help="default DRAM KV per node = min(mult x GPU KV pool, kv_dram_fraction x host DRAM) (default 2.0)")
     g = b.add_argument_group("virtual-node tiering (shape-invariant)")
     g.add_argument("--vnodes", type=int, default=None, help="fixed virtual inference node count V")
     g.add_argument("--placement", default=None,

@@ -6,8 +6,8 @@ P physical benchmark client hosts that execute it:
   HBM KV per virtual node    Hv  = GPU KV pool from the GPU profile (models.node_kv_capacity:
                                    HBM - weights - runtime reserve), unless --hbm-kv-gib overrides it
   host DRAM per virtual node Hs  = host_dram_gib_per_8gpu x (GPUs per virtual node / 8)
-  DRAM KV per virtual node   Dv  = min(--dram-kv-mult x Hv, kv_dram_fraction x Hs)
-                                   (--dram-kv-mult default 2.0, kv_dram_fraction default 0.5)
+  DRAM KV per virtual node   Dv  = dram_kv_gib_per_8gpu (GPU profile: the platform's expected
+                                   DRAM KV tier for an 8-GPU server) x (GPUs per virtual node / 8)
                                    unless --dram-kv-gib overrides it
   session -> virtual node    crc32(session) % V (sticky) or a seeded draw over V (random)
   virtual node -> physical host  --nodes P physical clients, placement v % P (or --placement map)
@@ -25,34 +25,28 @@ import json
 
 GiB = 1024 ** 3
 
-DEFAULT_DRAM_KV_MULT = 2.0
-DEFAULT_KV_DRAM_FRACTION = 0.5
 
 
 class TopologyError(SystemExit):
     pass
 
 
-def default_dram_kv(hbm_kv_gib: float, gpus_per_vnode: float, profile: dict,
-                    mult: float = DEFAULT_DRAM_KV_MULT) -> dict:
-    """min(mult x GPU KV pool, kv_dram_fraction x host DRAM of the GPU server), per virtual node."""
-    if mult <= 0:
-        raise TopologyError(f"--dram-kv-mult must be > 0, got {mult}")
-    frac = float(profile.get("kv_dram_fraction", DEFAULT_KV_DRAM_FRACTION))
+def default_dram_kv(gpus_per_vnode: float, profile: dict) -> dict:
+    """The GPU profile's expected DRAM KV tier (dram_kv_gib_per_8gpu), scaled by GPUs per node / 8."""
+    if "dram_kv_gib_per_8gpu" not in profile:
+        raise TopologyError(f"GPU profile {profile.get('name')!r} has no dram_kv_gib_per_8gpu")
+    kv8 = float(profile["dram_kv_gib_per_8gpu"])
+    if kv8 < 0:
+        raise TopologyError(f"GPU profile {profile.get('name')!r}: dram_kv_gib_per_8gpu must be >= 0")
     host8 = float(profile["host_dram_gib_per_8gpu"])
-    host = host8 * gpus_per_vnode / 8.0
-    by_pool = mult * round(hbm_kv_gib, 1)   # the GPU KV pool as recorded in the schedule meta
-    by_host = frac * host
+    scale = gpus_per_vnode / 8.0
     return {
-        "dram_kv_mult": mult,
-        "kv_dram_fraction": frac,
+        "dram_kv_gib_per_8gpu": kv8,
         "host_dram_gib_per_8gpu": host8,
-        "host_dram_gib_per_vnode": round(host, 3),
-        "dram_from_kv_pool_gib": round(by_pool, 3),
-        "dram_host_cap_gib": round(by_host, 3),
-        "dram_kv_gib_per_vnode": round(min(by_pool, by_host), 3),
-        "dram_source": (f"min({mult:g} x GPU KV pool {hbm_kv_gib:.1f} GiB, "
-                        f"{frac:g} x host DRAM {host:.0f} GiB per virtual node)"),
+        "host_dram_gib_per_vnode": round(host8 * scale, 3),
+        "dram_kv_gib_per_vnode": round(kv8 * scale, 3),
+        "dram_source": (f"GPU profile {profile.get('name')} dram_kv_gib_per_8gpu {kv8:g} GiB x "
+                        f"({gpus_per_vnode:g} GPUs per node / 8)"),
     }
 
 

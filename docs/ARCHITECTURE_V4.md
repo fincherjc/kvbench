@@ -4,7 +4,7 @@ Status: implemented. aeiou is the only workload driver. The legacy Python I/O pa
 backends.py, curve.py, rdma_check.py, aeiou_exec.py, the boto3 target) has been removed.
 The design follows the four pillars Jordan set, with the decisions he locked in:
 1. The workload is fixed; benchmark clients are executors only. V virtual inference nodes are decoupled from P physical client hosts.
-2. Simulated DRAM per node = min(2 x GPU KV pool, 0.5 x GPU server host DRAM) (see section 3). --dram-kv-gib is the explicit override.
+2. Simulated DRAM per node = the GPU profile's expected platform DRAM KV tier (`dram_kv_gib_per_8gpu`, scaled by GPUs per node / 8) (see section 3). --dram-kv-gib is the only override.
 3. kvbench compiles execution plans that aeiou runs. Classifying write drops as FAIL lives in kvbench's scorer, so the upstream aeiou PR stays focused on S3 and S3/RDMA.
 4. kvbench stays standalone for now, with no dependency on mlpstorage. The mlcommons/storage drop-in adapter comes later and plugs in through the interfaces below.
 
@@ -55,14 +55,13 @@ Definitions:
 
 Default DRAM (the same rule in legacy mode):
 - host DRAM per virtual node = host_dram_gib_per_8gpu (GPU profile) x GPUs per node / 8.
-- DRAM per node = min(--dram-kv-mult x H_v, kv_dram_fraction x host DRAM per virtual node).
-- Defaults: --dram-kv-mult 2.0, kv_dram_fraction 0.5 (GPU profile).
-- H100 TP8: mixtral-8x22b 578.8 GiB, dense-320k 843.2 GiB, mistral-small-24b 1014.6 GiB.
-  H200 and B200 are capped at 0.5 x 2048 = 1024 GiB; 8-GPU GB200 at 0.5 x 1920 = 960 GiB.
-- --dram-kv-mult sweeps the ratio to the KV pool; the host DRAM cap still applies.
+- host DRAM is recorded for reference only; it does not enter the DRAM KV default.
+- DRAM per node = dram_kv_gib_per_8gpu (GPU profile) x GPUs per node / 8.
+- Per 8-GPU node: 1024 GiB on A100-80, H100, H100-NVL, H200, B200, B300, MI300X; 960 GiB on GB200;
+  512 GiB on A100-40 and MI250X; 1920 GiB on GH200; 1280 GiB on MI325X; 1536 GiB on MI350X/MI355X.
 
 Override:
-- --dram-kv-gib sets DRAM per node explicitly.
+- --dram-kv-gib sets DRAM per node explicitly (the only DRAM override).
 
 Simulated DRAM is metadata for the tier simulation only. It never depends on the RAM of the
 physical clients, so small clients run the same GPU-server workload and schedule.py emits no

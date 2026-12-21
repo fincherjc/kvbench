@@ -9,7 +9,7 @@
     "Instinct MI300X",
     "MI300"
   ],
-  "host_dram_gib_per_8gpu": 1536.0,
-  "host_dram_reference": "8-GPU MI300X platform: 1.5 TB DDR5 host memory (24 x 64 GB reference)",
-  "kv_dram_fraction": 0.5
+  "host_dram_gib_per_8gpu": 2048.0,
+  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI300X recommended minimum system memory 2.0 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html); Dell XE9680 32 DIMMs, Lenovo SR685a V3 / Supermicro AS-8125GS-TNMR2 24 DIMMs",
+  "dram_kv_gib_per_8gpu": 1024.0
 }

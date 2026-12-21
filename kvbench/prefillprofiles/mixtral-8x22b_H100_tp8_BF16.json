@@ -1,0 +1,13 @@
+{
+  "model": "mixtral-8x22b",
+  "gpu": "H100",
+  "tp": 8,
+  "dtype": "BF16",
+  "kind": "parametric",
+  "overhead_s": 0.0,
+  "s_per_token": 3.0517578125e-05,
+  "s_per_token2": 0.0,
+  "calibrated": true,
+  "source": "vLLM PR#9384 comment 2024-10-18: H100 TP8 BF16, 8 prompts x 8192 tokens prefilled in 2.00 s => 32768 tok/s. https://github.com/vllm-project/vllm/pull/9384#issuecomment-2421448973",
+  "note": "Linear from a batched 8k measurement. No long-context attention term, so it overstates GPU speed at 64k+ (conservative for storage)."
+}

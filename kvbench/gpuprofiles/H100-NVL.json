@@ -1,0 +1,13 @@
+{
+  "name": "H100-NVL",
+  "vendor": "NVIDIA",
+  "note": "NVIDIA H100 NVL 94 GiB HBM3",
+  "hbm_per_gpu_gib": 94.0,
+  "memory": "HBM3",
+  "runtime_reserve_per_gpu_gib": 13.2,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "H100 NVL",
+    "H100NVL"
+  ]
+}

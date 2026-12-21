@@ -1,0 +1,12 @@
+{
+  "name": "MI355X",
+  "vendor": "AMD",
+  "note": "AMD Instinct MI355X 288 GB HBM3E",
+  "hbm_per_gpu_gib": 288.0,
+  "memory": "HBM3E",
+  "runtime_reserve_per_gpu_gib": 40.3,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "Instinct MI355X"
+  ]
+}

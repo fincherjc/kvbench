@@ -1,0 +1,7 @@
+{
+  "logging": { "dir": "/tmp", "level": "ERROR" },
+  "properties": {
+    "rdma_dev_addr_list": [ "10.57.121.100" ],
+    "allow_compat_mode": true
+  }
+}

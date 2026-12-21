@@ -1,0 +1,15 @@
+{
+  "name": "A100-80",
+  "vendor": "NVIDIA",
+  "note": "NVIDIA A100 80GB (SXM/PCIe) HBM2e",
+  "hbm_per_gpu_gib": 80.0,
+  "memory": "HBM2e",
+  "runtime_reserve_per_gpu_gib": 11.0,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "A100",
+    "A100 80GB",
+    "A100-80GB",
+    "A100 SXM"
+  ]
+}

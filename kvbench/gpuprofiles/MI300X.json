@@ -1,0 +1,13 @@
+{
+  "name": "MI300X",
+  "vendor": "AMD",
+  "note": "AMD Instinct MI300X 192 GB HBM3",
+  "hbm_per_gpu_gib": 192.0,
+  "memory": "HBM3",
+  "runtime_reserve_per_gpu_gib": 26.9,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "Instinct MI300X",
+    "MI300"
+  ]
+}

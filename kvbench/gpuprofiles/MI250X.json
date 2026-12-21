@@ -1,0 +1,13 @@
+{
+  "name": "MI250X",
+  "vendor": "AMD",
+  "note": "AMD Instinct MI250X 128 GB HBM2e",
+  "hbm_per_gpu_gib": 128.0,
+  "memory": "HBM2e",
+  "runtime_reserve_per_gpu_gib": 17.9,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "Instinct MI250X",
+    "MI250"
+  ]
+}

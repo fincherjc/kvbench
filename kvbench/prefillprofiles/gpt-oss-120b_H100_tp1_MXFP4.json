@@ -1,0 +1,17 @@
+{
+  "model": "gpt-oss-120b",
+  "gpu": "H100",
+  "tp": 1,
+  "dtype": "MXFP4",
+  "kind": "points",
+  "points": [
+    {"context_tokens": 1024, "prefill_s": 0.075},
+    {"context_tokens": 8192, "prefill_s": 0.60},
+    {"context_tokens": 32768, "prefill_s": 2.60},
+    {"context_tokens": 65536, "prefill_s": 6.10},
+    {"context_tokens": 98304, "prefill_s": 10.30}
+  ],
+  "calibrated": true,
+  "source": "Millstone AI, vLLM MXFP4 gpt-oss-120b on 1x H100 SXM, TTFT at concurrency 1. https://www.millstoneai.com/inference-benchmark/gpt-oss-120b-mxfp4-1x-h100-sxm",
+  "note": "TP1 measurement: only valid for schedules built with --tp 1. Unloaded-GPU TTFT."
+}

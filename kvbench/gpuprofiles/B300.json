@@ -1,0 +1,14 @@
+{
+  "name": "B300",
+  "vendor": "NVIDIA",
+  "note": "NVIDIA B300 288 GiB HBM3e (Blackwell Ultra)",
+  "hbm_per_gpu_gib": 288.0,
+  "memory": "HBM3e",
+  "runtime_reserve_per_gpu_gib": 80.0,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "GB300",
+    "B300 SXM",
+    "Blackwell Ultra"
+  ]
+}

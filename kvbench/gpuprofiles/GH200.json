@@ -1,0 +1,13 @@
+{
+  "name": "GH200",
+  "vendor": "NVIDIA",
+  "note": "NVIDIA GH200 Grace Hopper 96 GiB HBM3",
+  "hbm_per_gpu_gib": 96.0,
+  "memory": "HBM3",
+  "runtime_reserve_per_gpu_gib": 13.4,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "Grace Hopper",
+    "GH200 96GB"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "B200",
+  "vendor": "NVIDIA",
+  "note": "NVIDIA B200 SXM ~192 GiB HBM3e (Blackwell)",
+  "hbm_per_gpu_gib": 192.0,
+  "memory": "HBM3e",
+  "runtime_reserve_per_gpu_gib": 26.9,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "B200 SXM",
+    "HGX B200"
+  ]
+}

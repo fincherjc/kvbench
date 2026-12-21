@@ -1,0 +1,12 @@
+{
+  "name": "MI325X",
+  "vendor": "AMD",
+  "note": "AMD Instinct MI325X 256 GB HBM3E",
+  "hbm_per_gpu_gib": 256.0,
+  "memory": "HBM3E",
+  "runtime_reserve_per_gpu_gib": 35.8,
+  "default_dram_kv_gib": 512.0,
+  "aliases": [
+    "Instinct MI325X"
+  ]
+}

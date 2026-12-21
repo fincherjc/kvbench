@@ -1,0 +1,10 @@
+{
+  "logging": { "dir": "/tmp", "level": "DEBUG" },
+  "profile": { "cufile_stats": 0 },
+  "properties": {
+    "rdma_peer_type": "dmabuf",
+    "rdma_dev_addr_list": [ "10.57.121.100" ],
+    "rdma_load_balancing_policy": "RoundRobin",
+    "rdma_transport_type": "EXT_RC_V1"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "model": "tiny-test",
+  "gpu": "H100",
+  "tp": 2,
+  "dtype": "BF16",
+  "kind": "parametric",
+  "overhead_s": 0.01,
+  "s_per_token": 2e-05,
+  "s_per_token2": 1e-10,
+  "calibrated": true,
+  "source": "TEST ONLY: synthetic curve for the harness self-test",
+  "note": "Not a real GPU number."
+}

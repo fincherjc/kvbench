@@ -71,25 +71,25 @@ Inspect `ceiling.json` and `headroom_node0.json`: confirm `headroom_passed: true
 
 ## 3. Building Client-Shape-Invariant Schedules
 
-Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to 2x the node's total GPU HBM, rounded to the nearest power of two GiB (8x H100 80 GiB: 640 -> 1280 -> 1024; 8x B200 192 GiB: 1536 -> 3072 -> 4096). `--client-ram-gib` without `--dram-alpha` only checks physical headroom, so the client shape never changes the simulated cache:
+Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to min(2x the GPU KV pool, 0.5x the GPU server's host DRAM) from the GPU profile (H100 TP8 mixtral-8x22b: 578.8 GiB; H200/B200 capped at 1024 GiB; 8-GPU GB200 at 960 GiB). It is metadata only and never depends on physical client RAM, so the client shape never changes the simulated cache. `--nodes P` sets how many physical clients execute the V virtual nodes:
 
 ```bash
-# Example A: 2 large clients, V=6 virtual nodes, default DRAM (2x HBM, nearest power of two)
+# Example A: 2 physical clients, V=6 virtual nodes, default DRAM
 python3 kvbench/schedule.py build \
   --trace /data/traces/agentic_lab_2000s.jsonl \
   --trace-format auto \
   --out /tmp/sched_2x384 \
   --model mixtral-8x22b --gpu H100 --preset write-through --tiers shared \
-  --client-ram-gib 384,384 --vnodes 6 \
+  --nodes 2 --vnodes 6 \
   --shared-cap-gib 2048 --seed 42
 
-# Example B: 6 smaller clients, same V=6 virtual nodes
+# Example B: 6 physical clients, same V=6 virtual nodes
 python3 kvbench/schedule.py build \
   --trace /data/traces/agentic_lab_2000s.jsonl \
   --trace-format auto \
   --out /tmp/sched_6x128 \
   --model mixtral-8x22b --gpu H100 --preset write-through --tiers shared \
-  --client-ram-gib 6x128 --vnodes 6 \
+  --nodes 6 --vnodes 6 \
   --shared-cap-gib 2048 --seed 42
 ```
 

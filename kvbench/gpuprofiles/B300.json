@@ -5,10 +5,12 @@
   "hbm_per_gpu_gib": 288.0,
   "memory": "HBM3e",
   "runtime_reserve_per_gpu_gib": 80.0,
-  "default_dram_kv_gib": 512.0,
   "aliases": [
     "GB300",
     "B300 SXM",
     "Blackwell Ultra"
-  ]
+  ],
+  "host_dram_gib_per_8gpu": 2048.0,
+  "host_dram_reference": "DGX B300: 2 TB default system memory (up to 4 TB)",
+  "kv_dram_fraction": 0.5
 }

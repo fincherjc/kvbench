@@ -30,11 +30,11 @@ trace -> schedule.py (node*.jsonl + summary.json)
       -> analyze.py / score.py / report.py (M1-M5, INVALID vs FAIL, MLPerf-style headline metrics)
 ```
 
-Simulated DRAM per virtual node defaults to 2x the node's total GPU HBM, rounded to the nearest
-power of two GiB (exact midpoint rounds up): 8x H100 80 GiB = 640 -> 1280 -> 1024 GiB;
-8x B200 192 GiB = 1536 -> 3072 -> 4096 GiB. Tune with `--dram-hbm-mult` and
-`--dram-round-pow2` / `--no-dram-round-pow2`. `--dram-alpha` with `--client-ram-gib` overrides it;
-`--client-ram-gib` alone is only a physical headroom check and never sizes the simulated cache.
+Simulated DRAM per node defaults to min(2x the GPU KV pool, 0.5x the GPU server's host DRAM),
+with host DRAM from the GPU profile: H100 TP8 mixtral-8x22b = 578.8 GiB, dense-320k = 843.2 GiB,
+mistral-small-24b = 1014.6 GiB; H200 and B200 cap at 1024 GiB, 8-GPU GB200 at 960 GiB.
+`--dram-kv-mult` (default 2.0) sweeps the ratio; `--dram-kv-gib` overrides it explicitly.
+Simulated DRAM is metadata only and never depends on physical client RAM.
 
 ## Files
 

@@ -1,0 +1,15 @@
+{
+  "name": "GB200",
+  "vendor": "NVIDIA",
+  "note": "NVIDIA GB200 Grace Blackwell superchip GPU, 180 GiB HBM3e",
+  "hbm_per_gpu_gib": 180.0,
+  "memory": "HBM3e",
+  "runtime_reserve_per_gpu_gib": 25.2,
+  "aliases": [
+    "GB200 NVL72",
+    "Grace Blackwell"
+  ],
+  "host_dram_gib_per_8gpu": 1920.0,
+  "host_dram_reference": "8-GPU GB200 NVL: 4 Grace CPUs x 480 GB LPDDR5X",
+  "kv_dram_fraction": 0.5
+}

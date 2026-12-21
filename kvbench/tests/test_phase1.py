@@ -251,17 +251,17 @@ class TestScheduleFormats(Fixtures):
 
 
 class TestVirtualNodes(Fixtures):
-    VN = ["--vnodes", "8", "--dram-alpha", "0.5"]
+    VN = ["--vnodes", "8"]
 
-    def build(self, ram, extra, name):
+    def build(self, nodes, extra, name):
         out = self.tmp / name
-        run_schedule(["--trace", str(MINI), *BASE_ARGS, *extra, "--client-ram-gib", ram, *self.VN,
+        run_schedule(["--trace", str(MINI), *BASE_ARGS, *extra, "--nodes", str(nodes), *self.VN,
                       "--out", str(out)])
         return out
 
     def check_pair(self, extra):
-        a = self.build("512,512", extra, "a")
-        b = self.build("8x128", extra, "b")
+        a = self.build(2, extra, "a")
+        b = self.build(8, extra, "b")
         ma, ra, fa = read_sched(a)
         mb, rb, fb = read_sched(b)
         self.assertEqual((len(fa), len(fb)), (2, 8))
@@ -285,12 +285,14 @@ class TestVirtualNodes(Fixtures):
         ta, tb = sa["topology"], sb["topology"]
         self.assertEqual((ta["vnodes"], tb["vnodes"]), (8, 8))
         self.assertEqual((ta["physical_hosts"], tb["physical_hosts"]), (2, 8))
-        self.assertEqual(ta["aggregate_client_ram_gib"], 1024)
-        self.assertEqual(tb["aggregate_client_ram_gib"], 1024)
-        self.assertEqual(ta["total_dram_kv_gib"], 512)
-        self.assertEqual(ta["dram_kv_gib_per_vnode"], 64)
-        self.assertEqual(ma["dram_kv_gib"], 64)
-        self.assertEqual(ta["hbm_kv_gib_per_vnode"], 0.02)
+        self.assertEqual((ma["nodes"], mb["nodes"]), (2, 8))
+        # simulated DRAM depends only on the GPU server: tiny-test TP2, host DRAM 2048 x 2/8 = 512, cap 256
+        for t in (ta, tb):
+            self.assertEqual(t["hbm_kv_gib_per_vnode"], 0.02)
+            self.assertEqual(t["host_dram_gib_per_vnode"], 512.0)
+            self.assertEqual(t["dram_kv_gib_per_vnode"], 0.0)   # 2 x 0.02 GiB rounds to 0.0
+            self.assertFalse([k for k in t if "client_ram" in k or "alpha" in k])
+        self.assertEqual(ma["dram_kv_gib"], 0.0)
         self.assertEqual(sa["records_per_host"], [sum(r["node"] == h for r in ra) for h in range(2)])
         return sa
 
@@ -313,32 +315,32 @@ class TestVirtualNodes(Fixtures):
                          "--shared-cap-gib", "0.2", "--sessions", "24"])
 
     def test_uneven_hosts_same_aggregate(self):
-        a = self.build("512,512", ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"], "a")
-        c = self.build("256,128,512,128", ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"], "c")
+        a = self.build(2, ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"], "a")
+        c = self.build(4, ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60",
+                           "--placement", "0,1,2,3,0,1,2,3"], "c")
         fa = json.loads((a / "summary.json").read_text())["storage_io_fingerprint"]["sha256"]
         fc = json.loads((c / "summary.json").read_text())["storage_io_fingerprint"]["sha256"]
         self.assertEqual(fa, fc)
         self.assertEqual(len(read_sched(c)[2]), 4)
 
-    def test_alpha_and_memory_change_the_stream(self):
-        a = self.build("512,512", ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"], "a")
-        out = self.tmp / "small"
-        run_schedule(["--trace", str(MINI), *BASE_ARGS, "--tiers", "shared", "--arrival-rate", "2",
-                      "--sessions", "60", "--client-ram-gib", "8x1", "--vnodes", "8", "--dram-alpha", "0.0001", "--out", str(out)])
+    def test_dram_override_changes_the_stream(self):
+        extra = ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"]
+        a = self.build(2, extra, "a")
+        b = self.build(2, [*extra, "--dram-kv-gib", "0.002"], "b")
         fa = json.loads((a / "summary.json").read_text())["storage_io_fingerprint"]["sha256"]
-        fs = json.loads((out / "summary.json").read_text())["storage_io_fingerprint"]["sha256"]
-        self.assertNotEqual(fa, fs, "less client memory -> smaller DRAM -> different storage I/O")
+        fb = json.loads((b / "summary.json").read_text())["storage_io_fingerprint"]["sha256"]
+        self.assertNotEqual(fa, fb, "different simulated DRAM -> different storage I/O")
 
     def test_explicit_placement(self):
         out = self.tmp / "p"
         run_schedule(["--trace", str(MINI), *BASE_ARGS, "--tiers", "shared", "--arrival-rate", "2",
-                      "--sessions", "60", "--client-ram-gib", "512,512", "--vnodes", "8",
+                      "--sessions", "60", "--nodes", "2", "--vnodes", "8",
                       "--placement", "0,0,0,0,1,1,1,1", "--out", str(out)])
         _, recs, files = read_sched(out)
         self.assertEqual(len(files), 2)
         for r in recs:
             self.assertEqual(r["node"], 0 if r["vnode"] < 4 else 1)
-        ref = self.build("512,512", ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"], "ref")
+        ref = self.build(2, ["--tiers", "shared", "--arrival-rate", "2", "--sessions", "60"], "ref")
         self.assertEqual(json.loads((out / "summary.json").read_text())["storage_io_fingerprint"]["sha256"],
                          json.loads((ref / "summary.json").read_text())["storage_io_fingerprint"]["sha256"])
 
@@ -346,33 +348,42 @@ class TestVirtualNodes(Fixtures):
         out = self.tmp / "h"
         run_schedule(["--trace", str(MINI), "--model", "tiny-test", "--gpu", "H100", "--tp", "2",
                       "--prefill-tps", "200000", "--tiers", "shared", "--arrival-rate", "2", "--sessions", "20",
-                      "--client-ram-gib", "2x512", "--vnodes", "4", "--out", str(out)])
+                      "--nodes", "2", "--vnodes", "4", "--out", str(out)])
         from models import node_kv_capacity
         meta, _, _ = read_sched(out)
-        self.assertAlmostEqual(meta["hbm_kv_gib"], round(node_kv_capacity("H100", "tiny-test", 2, 2)["hbm_kv_gib"], 1))
-        # default: 2 x (2 x H100 80 GiB) = 320 -> nearest power of two = 256 GiB per virtual node
-        self.assertEqual(meta["topology"]["dram_kv_gib_per_vnode"], 256.0)
+        hbm = node_kv_capacity("H100", "tiny-test", 2, 2)["hbm_kv_gib"]
+        self.assertAlmostEqual(meta["hbm_kv_gib"], round(hbm, 1))
+        # default: min(2 x GPU KV pool, 0.5 x 2048 x 2/8 host DRAM) per virtual node
+        self.assertEqual(meta["topology"]["dram_kv_gib_per_vnode"], round(min(2 * round(hbm, 1), 256.0), 3))
+
+    def test_default_physical_hosts_is_one(self):
+        out = self.tmp / "one"
+        run_schedule(["--trace", str(MINI), *BASE_ARGS, "--tiers", "shared", "--arrival-rate", "2",
+                      "--sessions", "20", "--vnodes", "4", "--out", str(out)])
+        meta, _, files = read_sched(out)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(meta["nodes"], 1)
 
     def test_errors(self):
         base = ["--trace", str(MINI), *BASE_ARGS, "--tiers", "shared", "--out", str(self.tmp / "e")]
-        for bad in (["--client-ram-gib", "512,512"],                       # no --vnodes
-                    ["--client-ram-gib", "512", "--vnodes", "4", "--dram-kv-gib", "3"],
-                    ["--client-ram-gib", "0,5", "--vnodes", "4"],
-                    ["--client-ram-gib", "512,512", "--vnodes", "4", "--placement", "0,0,0,0"]):
+        for bad in (["--placement", "0,0,0,0"],                                   # --placement without --vnodes
+                    ["--nodes", "2", "--vnodes", "4", "--placement", "0,0,0,0"],  # host 1 gets nothing
+                    ["--nodes", "0", "--vnodes", "4"],
+                    ["--vnodes", "0"]):
             r = subprocess.run([sys.executable, "schedule.py", "build", *base, *bad], cwd=KV,
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, bad)
 
 
 class TestTopologyHelpers(unittest.TestCase):
-    def test_parse(self):
-        self.assertEqual(vnodes.parse_client_ram("512,512"), [512.0, 512.0])
-        self.assertEqual(vnodes.parse_client_ram("8x128"), [128.0] * 8)
-        t = vnodes.topology("8x128", 8, 0.5, 10.0)
-        self.assertEqual(t["dram_kv_gib_per_vnode"], 64.0)
+    def test_placement_and_dram(self):
+        dram = vnodes.default_dram_kv(289.37, 8, {"host_dram_gib_per_8gpu": 2048, "kv_dram_fraction": 0.5})
+        self.assertEqual(dram["dram_kv_gib_per_vnode"], 578.8)
+        t = vnodes.topology(8, 8, 289.37, dram)
         self.assertEqual(t["vnode_to_host"], list(range(8)))
-        self.assertEqual(vnodes.topology("512,512", 8, 0.25, 10.0)["vnode_to_host"], [0, 1, 0, 1, 0, 1, 0, 1])
-        self.assertEqual(vnodes.topology("512,512", 8, 0.25, 10.0)["dram_kv_gib_per_vnode"], 32.0)
+        self.assertEqual(vnodes.topology(8, 2, 289.37, dram)["vnode_to_host"], [0, 1, 0, 1, 0, 1, 0, 1])
+        self.assertEqual(vnodes.topology(8, None, 289.37, dram)["physical_hosts"], 1)
+        self.assertEqual(t["total_dram_kv_gib"], 4630.4)
 
 
 class TestBackwardCompatibility(unittest.TestCase):

@@ -4,7 +4,7 @@ Status: implemented. aeiou is the only workload driver. The legacy Python I/O pa
 backends.py, curve.py, rdma_check.py, aeiou_exec.py, the boto3 target) has been removed.
 The design follows the four pillars Jordan set, with the decisions he locked in:
 1. The workload is fixed; benchmark clients are executors only. V virtual inference nodes are decoupled from P physical client hosts.
-2. Simulated DRAM per virtual node = 2x the node's total GPU HBM, rounded to the nearest power of two GiB (see section 3). alpha x client RAM remains an explicit override.
+2. Simulated DRAM per node = min(2 x GPU KV pool, 0.5 x GPU server host DRAM) (see section 3). --dram-kv-gib is the explicit override.
 3. kvbench compiles execution plans that aeiou runs. Classifying write drops as FAIL lives in kvbench's scorer, so the upstream aeiou PR stays focused on S3 and S3/RDMA.
 4. kvbench stays standalone for now, with no dependency on mlpstorage. The mlcommons/storage drop-in adapter comes later and plugs in through the interfaces below.
 
@@ -46,22 +46,27 @@ Request: {"session", "node", "parent", "start_s", "service_s", "in_tokens", "out
 
 schedule.py build gains --trace-format auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace (default auto). AIPerf/Mooncake input still goes through the original reader, so existing invocations produce byte-identical schedules (tested against baseline commit 23f46b1). traces.py convert writes the canonical file and records the input SHA-256.
 
-## 3. HBM-scaled, shape-invariant virtual-node tiering
+## 3. GPU-server-scaled, shape-invariant virtual-node tiering
 
 Definitions:
-- V virtual inference nodes (--vnodes), fixed by the workload definition. Virtual-node mode is on when --vnodes or --client-ram-gib is given.
-- P physical client hosts. --client-ram-gib ("512,512" or "8x128") describes them; without it the fleet is one nominal host.
-- Total GPU HBM per virtual node = hbm_per_gpu_gib (GPU profile) x GPUs per node (tp). H100 80 GiB, B200 192 GiB.
+- V virtual inference nodes (--vnodes), fixed by the workload definition. Virtual-node mode is on when --vnodes is given.
+- P physical client hosts (--nodes). With --vnodes the default is P = 1.
+- GPU KV pool per virtual node H_v = (hbm_per_gpu_gib - weights per GPU - runtime_reserve_per_gpu_gib) x GPUs per node. H100 80 GiB, B200 180 GiB.
 
-Default DRAM:
-- raw = --dram-hbm-mult (default 2.0) x total GPU HBM per virtual node.
-- DRAM per virtual node = nearest power of two GiB of raw (--dram-round-pow2, default on). nearest_pow2 rounds an exact midpoint up: with 2^e <= x < 2^(e+1), x rounds up when x >= 1.5 x 2^e. Python's round() is not used because it rounds halves to even.
-- 8x H100 80 GiB: 640 -> 1280 -> 1024 GiB. 8x B200 192 GiB: 1536 -> 3072 -> 4096 GiB.
-- --no-dram-round-pow2 keeps the raw value.
+Default DRAM (the same rule in legacy mode):
+- host DRAM per virtual node = host_dram_gib_per_8gpu (GPU profile) x GPUs per node / 8.
+- DRAM per node = min(--dram-kv-mult x H_v, kv_dram_fraction x host DRAM per virtual node).
+- Defaults: --dram-kv-mult 2.0, kv_dram_fraction 0.5 (GPU profile).
+- H100 TP8: mixtral-8x22b 578.8 GiB, dense-320k 843.2 GiB, mistral-small-24b 1014.6 GiB.
+  H200 and B200 are capped at 0.5 x 2048 = 1024 GiB; 8-GPU GB200 at 0.5 x 1920 = 960 GiB.
+- --dram-kv-mult sweeps the ratio to the KV pool; the host DRAM cap still applies.
 
-Overrides:
-- --dram-alpha A with --client-ram-gib: DRAM total = A x aggregate client RAM, split over V (the earlier rule).
-- --client-ram-gib without --dram-alpha does not size DRAM. It is a physical headroom check: schedule.py warns if the simulated DRAM per virtual node exceeds the client RAM per virtual node.
+Override:
+- --dram-kv-gib sets DRAM per node explicitly.
+
+Simulated DRAM is metadata for the tier simulation only. It never depends on the RAM of the
+physical clients, so small clients run the same GPU-server workload and schedule.py emits no
+client-RAM warning. HeadroomSampler monitors real client RAM, CPU and NIC headroom at runtime.
 
 Other tier rules:
 - HBM KV per virtual node H_v = node_kv_capacity(gpu, model, tp), or --hbm-kv-gib.
@@ -71,14 +76,14 @@ Other tier rules:
 
 Why naive per-client sizing breaks invariance: if each physical client simulated one server with a cache the size of its own RAM, 2 x 512 GiB would give 2 large caches and 8 x 128 GiB would give 8 small ones. Small caches evict more, and routing spreads reuse over more caches, so storage reads and writes would depend on client shape.
 
-Why this design is invariant: routing, tier capacities and the LRU tier simulation all run over the V virtual nodes. P only decides which node<p>.jsonl file a record is written to. So for fixed (trace, V, DRAM per virtual node, seed, tiers, policies), every storage lookup, GET, PUT and DELETE (time, virtual node, tier, block, bytes) is identical for any P and any split of M across hosts.
+Why this design is invariant: routing, tier capacities and the LRU tier simulation all run over the V virtual nodes. P only decides which node<p>.jsonl file a record is written to. So for fixed (trace, V, GPU server, seed, tiers, policies), every storage lookup, GET, PUT and DELETE (time, virtual node, tier, block, bytes) is identical for any P.
 
 Outputs in virtual-node mode:
 - node<p>.jsonl is physical host p. Each record has "vnode" (virtual node) and "node" (physical host).
-- meta.topology and summary.topology record V, P, the RAM list, M, alpha, D_total, D_v, H_v and the placement.
+- meta.topology and summary.topology record V, P, H_v, the DRAM multiplier, host DRAM, the KV-pool and host-cap terms, D_v and the placement.
 - summary.storage_io_fingerprint is the SHA-256 over every storage-tier lookup/get/put/delete as (time_ms, vnode, tier, op, block, bytes), sorted. It is independent of P.
 
-Tested: 2 x 512 GiB vs 8 x 128 GiB, and 256,128,512,128, with V=8 and alpha=0.5. The streams and fingerprints match for shared, local, both, write-through, evict-chain, random routing and rate mode.
+Tested: P=2 vs P=8 physical clients (and an explicit 4-host placement) with V=8. The streams and fingerprints match for shared, local, both, write-through, evict-chain, random routing and rate mode.
 
 Local-tier keys: plan.py names local objects v<vnode>_b<block>_s<shard>, so virtual nodes colocated on one host never share local objects. Shared-tier objects are b<block>_s<shard>. Tested in test_05_plan_vnode_local_key_isolation, and shape invariance is tested end to end through bin/aeiou (2 x 512 GiB vs 8 x 128 GiB).
 

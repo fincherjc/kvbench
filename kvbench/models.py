@@ -88,7 +88,7 @@ def weights_per_gpu_gib(model: str, tp: int, weight_bytes: float | None = None) 
 
 def node_kv_capacity(gpu: str, model: str, tp: int, gpus: float | None = None,
                      weight_bytes: float | None = None) -> dict:
-    """HBM and DRAM KV capacity (GiB) for one client node representing `gpus` GPUs (default TP)."""
+    """HBM KV capacity (GiB) for one client node representing `gpus` GPUs (default TP)."""
     g = load_gpus()[normalize_gpu(gpu)]
     gpus = float(gpus or tp)
     w = weights_per_gpu_gib(model, tp, weight_bytes)
@@ -100,7 +100,6 @@ def node_kv_capacity(gpu: str, model: str, tp: int, gpus: float | None = None,
     return {
         "gpu": g["name"], "gpus_per_node": gpus, "weights_per_gpu_gib": round(w, 2),
         "hbm_kv_gib": round(per_gpu * gpus, 2),
-        "dram_kv_gib": round(g["default_dram_kv_gib"] * gpus / tp, 2),
     }
 
 

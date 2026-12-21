@@ -88,7 +88,8 @@ def _sigv4_put_bucket(endpoint: str, bucket: str, access_key: str, secret_key: s
             raise RuntimeError(f"create bucket failed: HTTP {resp.status}")
 
 
-def _build_schedule(out_dir: Path, client_ram_gib: str, vnodes: int = 8, dram_alpha: float = 0.5, tiers: str = "shared") -> dict:
+def _build_schedule(out_dir: Path, nodes: int = 1, vnodes: int = 8, dram_kv_gib: float | None = None,
+                    tiers: str = "shared") -> dict:
     argv = [
         "build",
         "--trace", str(MINI),
@@ -101,8 +102,8 @@ def _build_schedule(out_dir: Path, client_ram_gib: str, vnodes: int = 8, dram_al
         "--preset", "write-through",
         "--tiers", tiers,
         "--hbm-kv-gib", "0.005",
-        "--client-ram-gib", client_ram_gib,
-        "--dram-alpha", str(dram_alpha),
+        "--nodes", str(nodes),
+        *(["--dram-kv-gib", str(dram_kv_gib)] if dram_kv_gib is not None else []),
         "--vnodes", str(vnodes),
         "--shared-cap-gib", "100",
         "--seed", "42",
@@ -128,7 +129,7 @@ class TestPhase3E2E(unittest.TestCase):
     def test_01_posix_e2e_and_ceiling(self) -> None:
         self.assertTrue(AEIOU_BIN.is_file(), f"missing {AEIOU_BIN}")
         sched_dir = self.tmp / "sched_posix"
-        summary = _build_schedule(sched_dir, client_ram_gib="2x0.04", vnodes=4, dram_alpha=0.05, tiers="shared")
+        summary = _build_schedule(sched_dir, nodes=2, vnodes=4, dram_kv_gib=0.001, tiers="shared")
 
         ast_path = self.tmp / "posix"
         manifest = plan.compile_schedule(
@@ -231,7 +232,7 @@ class TestPhase3E2E(unittest.TestCase):
             _sigv4_put_bucket(endpoint_url, "kvbench", user, secret)
 
             sched_dir = self.tmp / "sched_s3"
-            summary = _build_schedule(sched_dir, client_ram_gib="2x0.04", vnodes=4, dram_alpha=0.05, tiers="shared")
+            summary = _build_schedule(sched_dir, nodes=2, vnodes=4, dram_kv_gib=0.001, tiers="shared")
 
             # Use write_style="staged" (.tmp -> .data rename) to prove --object-direct-put eliminates CopyObject!
             ast_path = self.tmp / "s3_staged"
@@ -299,13 +300,13 @@ class TestPhase3E2E(unittest.TestCase):
                     pipe.close()
 
     # ------------------------------------------------------------------
-    # 3. End-to-End Shape Invariance via aeiou (2x512 GiB vs 8x128 GiB)
+    # 3. End-to-End Shape Invariance via aeiou (P=2 vs P=8 physical clients, V=8)
     # ------------------------------------------------------------------
     def test_03_shape_invariance_e2e_via_aeiou(self) -> None:
         sched_2x512 = self.tmp / "sched_2x512"
         sched_8x128 = self.tmp / "sched_8x128"
-        sum_a = _build_schedule(sched_2x512, client_ram_gib="512,512", vnodes=8, dram_alpha=0.00005, tiers="shared")
-        sum_b = _build_schedule(sched_8x128, client_ram_gib="8x128", vnodes=8, dram_alpha=0.00005, tiers="shared")
+        sum_a = _build_schedule(sched_2x512, nodes=2, vnodes=8, dram_kv_gib=0.0064, tiers="shared")
+        sum_b = _build_schedule(sched_8x128, nodes=8, vnodes=8, dram_kv_gib=0.0064, tiers="shared")
 
         self.assertIsNotNone(sum_a.get("storage_io_fingerprint"))
         self.assertEqual(sum_a["storage_io_fingerprint"], sum_b["storage_io_fingerprint"])
@@ -415,7 +416,7 @@ class TestPhase3E2E(unittest.TestCase):
         argv = [sys.executable, str(KV / "schedule.py"), "build", "--trace", str(MINI), "--out", str(sched_dir),
                 "--model", "tiny-test", "--gpu", "H100", "--tp", "2", "--prefill-tps", "200000",
                 "--decode-tps", "2000", "--preset", "write-through", "--tiers", "both", "--hbm-kv-gib", "0.005",
-                "--client-ram-gib", "2x0.04", "--dram-alpha", "0.05", "--vnodes", "4", "--shared-cap-gib", "100",
+                "--nodes", "2", "--dram-kv-gib", "0.001", "--vnodes", "4", "--shared-cap-gib", "100",
                 "--local-cap-gib", "100", "--seed", "42"]
         subprocess.run(argv, check=True, stdout=subprocess.DEVNULL)
         summary = json.loads((sched_dir / "summary.json").read_text())
@@ -514,7 +515,7 @@ class TestPhase3E2E(unittest.TestCase):
     def test_07_session_sharded_read_lanes_overlap_and_s3_pass(self) -> None:
         import zlib
         sched_dir = self.tmp / "sched_shard"
-        summary = _build_schedule(sched_dir, client_ram_gib="2x0.04", vnodes=4, dram_alpha=0.05, tiers="shared")
+        summary = _build_schedule(sched_dir, nodes=2, vnodes=4, dram_kv_gib=0.001, tiers="shared")
         plans = {}
         for rl in (1, 4):
             prefix = self.tmp / f"shard{rl}"

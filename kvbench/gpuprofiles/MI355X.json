@@ -5,8 +5,10 @@
   "hbm_per_gpu_gib": 288.0,
   "memory": "HBM3E",
   "runtime_reserve_per_gpu_gib": 40.3,
-  "default_dram_kv_gib": 512.0,
   "aliases": [
     "Instinct MI355X"
-  ]
+  ],
+  "host_dram_gib_per_8gpu": 1536.0,
+  "host_dram_reference": "8-GPU MI355X platform: 1.5 TB DDR5 host memory (24 x 64 GB reference)",
+  "kv_dram_fraction": 0.5
 }

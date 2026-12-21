@@ -150,47 +150,17 @@ def build(a):
         raise SystemExit("use either --arrival-rate (session mode) or --node-input-tps (rate mode)")
 
     gpu = normalize_gpu(a.gpu)
-    vnode_mode = a.client_ram_gib is not None or a.vnodes is not None
+    vnode_mode = a.vnodes is not None
     if vnode_mode:
         # virtual-node tiering: the simulation runs over V virtual inference nodes, one GPU server
-        # each; --nodes / --hosts only describe the physical fleet in the legacy mode
-        if a.dram_kv_gib is not None:
-            raise SystemExit("--dram-kv-gib and --client-ram-gib both size DRAM; give one")
+        # each; --nodes P is the number of physical client hosts that execute them
         gpus_per_node = float(a.tp)
         sim_nodes = a.vnodes
-        cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
-        hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
-        if a.vnodes is None:
-            raise SystemExit("virtual-node mode needs --vnodes V")
-        ram_spec = a.client_ram_gib
-        if a.dram_alpha is not None:
-            if a.client_ram_gib is None:
-                raise SystemExit("--dram-alpha sizes DRAM from client RAM; give --client-ram-gib")
-            topo = vnodes.topology(ram_spec, a.vnodes, a.dram_alpha, hbm_gib, a.placement)
-            topo["dram_source"] = "dram-alpha x aggregate client RAM (override)"
-        else:
-            topo = vnodes.topology(ram_spec, a.vnodes, 1.0, hbm_gib, a.placement)
-            hbm_total = load_gpus()[gpu]["hbm_per_gpu_gib"] * gpus_per_node
-            topo.update(vnodes.dram_from_hbm(hbm_total, a.dram_hbm_mult, a.dram_round_pow2))
-            topo["dram_alpha"] = None
-            topo["total_dram_kv_gib"] = round(topo["dram_kv_gib_per_vnode"] * a.vnodes, 6)
-            topo["dram_source"] = (f"{a.dram_hbm_mult:g} x GPU HBM per virtual node"
-                                   + (", nearest power of two GiB" if a.dram_round_pow2 else ""))
-            if a.client_ram_gib is not None:
-                # client RAM is only a physical headroom sanity check here
-                agg_per_vnode = sum(topo["client_ram_gib"]) / a.vnodes
-                if topo["dram_kv_gib_per_vnode"] > agg_per_vnode:
-                    print(f"WARNING: simulated DRAM {topo['dram_kv_gib_per_vnode']:g} GiB/vnode exceeds client RAM "
-                          f"{agg_per_vnode:g} GiB/vnode; the clients may not hold the simulated cache", file=sys.stderr)
-                topo["client_ram_check_gib_per_vnode"] = round(agg_per_vnode, 3)
-        dram_gib = topo["dram_kv_gib_per_vnode"]
-        hosts = float(sim_nodes)                   # simulated GPU servers = virtual nodes
-        local_gib = a.local_cap_gib or 0           # per virtual node
-        phys_hosts = topo["physical_hosts"]
-        place = topo["vnode_to_host"]
     else:
-        if a.vnodes is not None or a.placement is not None:
-            raise SystemExit("--vnodes / --placement need --client-ram-gib")
+        if a.placement is not None:
+            raise SystemExit("--placement needs --vnodes")
+        if a.nodes is None:
+            a.nodes = 6
         if a.hosts:
             gpus_per_node = a.hosts * a.tp / a.nodes
         elif a.fleet_gpus:
@@ -200,12 +170,22 @@ def build(a):
         sim_nodes = a.nodes
         hosts = gpus_per_node * a.nodes / a.tp
         hosts_per_node = gpus_per_node / a.tp
-        cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
-        hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
-        dram_gib = a.dram_kv_gib if a.dram_kv_gib is not None else cap["dram_kv_gib"]
-        local_gib = (a.local_cap_gib or 0) * hosts_per_node          # per client node
         phys_hosts = a.nodes
         place = list(range(a.nodes))
+    cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
+    hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
+    dram_info = vnodes.default_dram_kv(hbm_gib, gpus_per_node, load_gpus()[gpu], a.dram_kv_mult)
+    if a.dram_kv_gib is not None:
+        dram_info.update(dram_kv_gib_per_vnode=a.dram_kv_gib, dram_source="--dram-kv-gib (explicit)")
+    dram_gib = dram_info["dram_kv_gib_per_vnode"]
+    if vnode_mode:
+        topo = vnodes.topology(a.vnodes, a.nodes, hbm_gib, dram_info, a.placement)
+        hosts = float(sim_nodes)                   # simulated GPU servers = virtual nodes
+        local_gib = a.local_cap_gib or 0           # per virtual node
+        phys_hosts = topo["physical_hosts"]
+        place = topo["vnode_to_host"]
+    else:
+        local_gib = (a.local_cap_gib or 0) * hosts_per_node          # per client node
     blk_bytes = kv_bytes_per_token(a.model, a.kv_bytes) * TRACE_BLOCK_TOKENS
     nblk = lambda gib: max(1, int(gib * GiB // blk_bytes))
     prefill_tps, prefill_src = (a.prefill_tps, "--prefill-tps") if a.prefill_tps else \
@@ -264,7 +244,7 @@ def build(a):
         "bytes_per_token": kv_bytes_per_token(a.model, a.kv_bytes),
         "object_bytes": object_bytes(a.model, a.chunk_tokens, a.tp, a.kv_bytes, a.layer_groups),
         "objects_per_block_per_rank": TRACE_BLOCK_TOKENS // a.chunk_tokens * a.layer_groups,
-        "nodes": a.nodes, "hosts": round(hosts, 3), "gpus_per_node": round(gpus_per_node, 3),
+        "nodes": phys_hosts, "hosts": round(hosts, 3), "gpus_per_node": round(gpus_per_node, 3),
         "hbm_kv_gib": round(hbm_gib, 1), "dram_kv_gib": round(dram_gib, 1),
         "tiers": a.tiers, "local_cap_gib_per_host": a.local_cap_gib, "local_cap_gib_per_node": round(local_gib, 1),
         "shared_cap_gib": a.shared_cap_gib, "weights_per_gpu_gib": cap["weights_per_gpu_gib"],
@@ -505,12 +485,14 @@ def main():
     b.add_argument("--chunk-tokens", type=int, default=256, choices=[128, 256, 512])
     b.add_argument("--layer-groups", type=int, default=1,
                    help="split each chunk into N objects (layer-wise transfer: smaller objects)")
-    b.add_argument("--nodes", type=int, default=6, help="client UVMs (one replay each)")
+    b.add_argument("--nodes", type=int, default=None,
+                   help="physical client hosts / UVMs (one replay each); default 6, or 1 with --vnodes")
     b.add_argument("--hosts", type=float, default=None, help="GPU servers in the simulated fleet")
     b.add_argument("--fleet-gpus", type=float, default=None, help="total GPUs (alternative to --hosts)")
     b.add_argument("--gpus-per-node", type=float, default=None, help="GPUs per client (default TP)")
     b.add_argument("--hbm-kv-gib", type=float, default=None, help="HBM KV per client node (default from GPU)")
-    b.add_argument("--dram-kv-gib", type=float, default=None, help="DRAM KV per client node (default from GPU)")
+    b.add_argument("--dram-kv-gib", type=float, default=None,
+                   help="explicit DRAM KV per node (default min(2 x GPU KV pool, 0.5 x host DRAM))")
     b.add_argument("--tiers", choices=["local", "shared", "both"], default="shared")
     b.add_argument("--local-cap-gib", type=float, default=None, help="local tier capacity per GPU server")
     b.add_argument("--shared-cap-gib", "--store-cap-gib", type=float, default=0,
@@ -536,15 +518,9 @@ def main():
                    help="GPU server prefill tok/s (default from the prefill curve at 32k)")
     b.add_argument("--decode-tps", type=float, default=60)
     b.add_argument("--seed", type=int, default=1)
-    g = b.add_argument_group("virtual-node tiering (client-memory-scaled, shape-invariant)")
-    g.add_argument("--client-ram-gib", default=None,
-                   help="usable RAM per physical client host, e.g. 512,512 or 8x128; enables virtual-node mode")
-    g.add_argument("--dram-hbm-mult", type=float, default=2.0,
-                   help="default DRAM per virtual node = mult x total GPU HBM of that node (default 2.0)")
-    g.add_argument("--dram-round-pow2", action=argparse.BooleanOptionalAction, default=True,
-                   help="round the HBM-derived DRAM to the nearest power of two GiB, midpoint up (default on)")
-    g.add_argument("--dram-alpha", type=float, default=None,
-                   help="override: simulated DRAM KV = alpha x aggregate client RAM (needs --client-ram-gib)")
+    b.add_argument("--dram-kv-mult", type=float, default=vnodes.DEFAULT_DRAM_KV_MULT,
+                   help="default DRAM KV per node = min(mult x GPU KV pool, kv_dram_fraction x host DRAM) (default 2.0)")
+    g = b.add_argument_group("virtual-node tiering (shape-invariant)")
     g.add_argument("--vnodes", type=int, default=None, help="fixed virtual inference node count V")
     g.add_argument("--placement", default=None,
                    help="virtual node -> physical host: 'mod' (default, v %% P) or V comma-separated host indices")

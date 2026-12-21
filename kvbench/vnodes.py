@@ -1,48 +1,59 @@
-"""Client-memory-scaled, shape-invariant virtual-node tiering.
+"""Shape-invariant virtual-node tiering.
 
-The workload is defined over V virtual inference nodes, never over the P physical benchmark
-client hosts that execute it:
+The workload is defined over V virtual inference nodes (one GPU server each), never over the
+P physical benchmark client hosts that execute it:
 
-  usable aggregate client RAM   M   = sum(client_ram_gib)
-  total simulated DRAM KV       Dt  = alpha * M
-  DRAM KV per virtual node      Dv  = Dt / V
-  HBM KV per virtual node       Hv  = from the GPU profile (models.node_kv_capacity for one
-                                      GPU server of TP GPUs: HBM - weights - runtime reserve),
-                                      unless --hbm-kv-gib overrides it
-  session -> virtual node       crc32(session) % V (sticky) or a seeded draw over V (random)
-  virtual node -> physical host placement map, default v % P (or an explicit map)
+  HBM KV per virtual node    Hv  = GPU KV pool from the GPU profile (models.node_kv_capacity:
+                                   HBM - weights - runtime reserve), unless --hbm-kv-gib overrides it
+  host DRAM per virtual node Hs  = host_dram_gib_per_8gpu x (GPUs per virtual node / 8)
+  DRAM KV per virtual node   Dv  = min(--dram-kv-mult x Hv, kv_dram_fraction x Hs)
+                                   (--dram-kv-mult default 2.0, kv_dram_fraction default 0.5)
+                                   unless --dram-kv-gib overrides it
+  session -> virtual node    crc32(session) % V (sticky) or a seeded draw over V (random)
+  virtual node -> physical host  --nodes P physical clients, placement v % P (or --placement map)
 
-Because routing, tier sizes and the tier simulation are all at virtual-node granularity, the
-aggregate storage I/O stream depends on (trace, V, M, alpha, seed, ...) and not on P or on how
-M is split across hosts. Physical hosts only decide which node<p>.jsonl file carries a record.
+Simulated DRAM is metadata for the tier simulation only: it is sized from the GPU server the
+virtual node represents, never from the RAM of the physical clients. Because routing, tier sizes
+and the tier simulation are all at virtual-node granularity, the aggregate storage I/O stream
+depends on (trace, V, GPU server, seed, ...) and not on P. Physical hosts only decide which
+node<p>.jsonl file carries a record.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 
 GiB = 1024 ** 3
+
+DEFAULT_DRAM_KV_MULT = 2.0
+DEFAULT_KV_DRAM_FRACTION = 0.5
 
 
 class TopologyError(SystemExit):
     pass
 
 
-def parse_client_ram(spec: str) -> list[float]:
-    """'512,512' -> [512.0, 512.0]; '8x128' -> eight hosts of 128 GiB."""
-    spec = str(spec).strip()
-    try:
-        if "x" in spec and "," not in spec:
-            n, gib = spec.lower().split("x", 1)
-            vals = [float(gib)] * int(n)
-        else:
-            vals = [float(x) for x in spec.split(",") if x.strip()]
-    except ValueError:
-        raise TopologyError(f"--client-ram-gib {spec!r}: use GiB per host, comma separated (512,512) or NxGIB (8x128)")
-    if not vals or any(v <= 0 for v in vals):
-        raise TopologyError(f"--client-ram-gib {spec!r}: need one positive GiB value per client host")
-    return vals
+def default_dram_kv(hbm_kv_gib: float, gpus_per_vnode: float, profile: dict,
+                    mult: float = DEFAULT_DRAM_KV_MULT) -> dict:
+    """min(mult x GPU KV pool, kv_dram_fraction x host DRAM of the GPU server), per virtual node."""
+    if mult <= 0:
+        raise TopologyError(f"--dram-kv-mult must be > 0, got {mult}")
+    frac = float(profile.get("kv_dram_fraction", DEFAULT_KV_DRAM_FRACTION))
+    host8 = float(profile["host_dram_gib_per_8gpu"])
+    host = host8 * gpus_per_vnode / 8.0
+    by_pool = mult * round(hbm_kv_gib, 1)   # the GPU KV pool as recorded in the schedule meta
+    by_host = frac * host
+    return {
+        "dram_kv_mult": mult,
+        "kv_dram_fraction": frac,
+        "host_dram_gib_per_8gpu": host8,
+        "host_dram_gib_per_vnode": round(host, 3),
+        "dram_from_kv_pool_gib": round(by_pool, 3),
+        "dram_host_cap_gib": round(by_host, 3),
+        "dram_kv_gib_per_vnode": round(min(by_pool, by_host), 3),
+        "dram_source": (f"min({mult:g} x GPU KV pool {hbm_kv_gib:.1f} GiB, "
+                        f"{frac:g} x host DRAM {host:.0f} GiB per virtual node)"),
+    }
 
 
 def parse_placement(spec: str | None, vnodes: int, hosts: int) -> list[int]:
@@ -59,57 +70,24 @@ def parse_placement(spec: str | None, vnodes: int, hosts: int) -> list[int]:
     return m
 
 
-def nearest_pow2(x: float) -> float:
-    """Nearest power of two; an exact midpoint (e.g. 3072 between 2048 and 4096) rounds up.
-
-    Python's round() is banker's rounding, so the midpoint is decided explicitly:
-    x rounds up to 2^(e+1) when x >= 1.5 * 2^e, where 2^e <= x < 2^(e+1).
-    """
-    if x <= 0:
-        raise TopologyError(f"cannot round {x} to a power of two")
-    e = math.floor(math.log2(x))
-    lo = 2.0 ** e
-    if lo > x:            # log2 rounding guard
-        lo /= 2
-    elif lo * 2 <= x:
-        lo *= 2
-    return lo * 2 if x >= 1.5 * lo else lo
-
-
-def dram_from_hbm(hbm_total_gib: float, mult: float = 2.0, round_pow2: bool = True) -> dict:
-    """Default simulated DRAM per virtual node: mult x the node's total GPU HBM, rounded to the
-    nearest power of two GiB. 8x H100 80 GiB: 640 -> 1280 -> 1024. 8x B200 192 GiB: 1536 -> 3072 -> 4096."""
-    raw = mult * hbm_total_gib
-    return {"dram_hbm_mult": mult, "dram_round_pow2": round_pow2, "hbm_total_gib_per_vnode": hbm_total_gib,
-            "dram_raw_gib": raw, "dram_kv_gib_per_vnode": nearest_pow2(raw) if round_pow2 else raw}
-
-
-def topology(client_ram, vnodes: int, alpha: float, hbm_per_vnode_gib: float, placement=None) -> dict:
+def topology(vnodes: int, hosts: int | None, hbm_kv_gib: float, dram: dict, placement=None) -> dict:
+    """Placement of V virtual nodes on P physical client hosts, plus the DRAM sizing fields."""
     if vnodes is None or vnodes < 1:
-        raise TopologyError("--client-ram-gib needs --vnodes V >= 1 (the fixed virtual inference node count)")
-    if not 0 < alpha <= 1:
-        raise TopologyError(f"--dram-alpha must be in (0, 1], got {alpha}")
-    if client_ram is None:
-        ram = []
-    else:
-        ram = parse_client_ram(client_ram) if isinstance(client_ram, str) else list(client_ram)
-    p = len(ram) or 1   # no client RAM given: one nominal host, placement only
+        raise TopologyError("--vnodes V must be >= 1 (the fixed virtual inference node count)")
+    p = hosts if hosts is not None else 1
+    if p < 1:
+        raise TopologyError("--nodes P (physical client hosts) must be >= 1")
     place = parse_placement(placement, vnodes, p)
-    total = alpha * sum(ram)
-    per = [place.count(h) for h in range(p)]
     return {
         "mode": "virtual-nodes",
         "vnodes": vnodes,
         "physical_hosts": p,
-        "client_ram_gib": ram,
-        "aggregate_client_ram_gib": round(sum(ram), 6),
-        "dram_alpha": alpha,
-        "total_dram_kv_gib": round(total, 6),
-        "dram_kv_gib_per_vnode": total / vnodes,
-        "hbm_kv_gib_per_vnode": hbm_per_vnode_gib,
+        "hbm_kv_gib_per_vnode": hbm_kv_gib,
+        **dram,
+        "total_dram_kv_gib": round(dram["dram_kv_gib_per_vnode"] * vnodes, 6),
         "placement": "explicit" if placement and placement != "mod" else "v mod P",
         "vnode_to_host": place,
-        "vnodes_per_host": per,
+        "vnodes_per_host": [place.count(h) for h in range(p)],
     }
 
 

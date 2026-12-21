@@ -1,13 +1,15 @@
 {
   "name": "B200",
   "vendor": "NVIDIA",
-  "note": "NVIDIA B200 SXM ~192 GiB HBM3e (Blackwell)",
-  "hbm_per_gpu_gib": 192.0,
+  "note": "NVIDIA B200 SXM 180 GiB HBM3e (Blackwell; 192 GB marketed)",
+  "hbm_per_gpu_gib": 180.0,
   "memory": "HBM3e",
-  "runtime_reserve_per_gpu_gib": 26.9,
-  "default_dram_kv_gib": 512.0,
+  "runtime_reserve_per_gpu_gib": 25.2,
   "aliases": [
     "B200 SXM",
     "HGX B200"
-  ]
+  ],
+  "host_dram_gib_per_8gpu": 2048.0,
+  "host_dram_reference": "DGX/HGX B200: 2 TB system memory",
+  "kv_dram_fraction": 0.5
 }

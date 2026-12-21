@@ -85,10 +85,10 @@ Local-tier keys: plan.py names local objects v<vnode>_b<block>_s<shard>, so virt
 ## 3a. Execution plan and scoring from aeiou
 
 plan.py builds one aeiou actor whose timeline has one lane per role:
-- read lane: at each turn, lookups (stat, expecting ENOENT) and GETs, inside one measured group "h<rid>", so aeiou reports that turn's hydration time;
+- read lanes: sessions sharded over --read-lanes lanes (default 4) by crc32(session id) % read_lanes, independent of the physical client count; at each turn, lookups (stat, expecting ENOENT) and GETs, inside one measured group "h<rid>", so aeiou reports that turn's hydration time;
 - write lane: PUTs at their scheduled times (native, or staged .tmp + rename; S3 staged writes use --object-direct-put);
 - delete lane: capacity evictions.
-All sessions share the role lanes. A lane per session made concurrent lanes touch the same objects; on S3 the resulting edge waits pushed host lateness p99 past aeiou's 10 ms validity limit. The cost is that reads of different sessions do not overlap each other.
+Writes and deletes stay on one lane each. One lane per session for both reads and writes pushed aeiou's host lateness p99 past its 10 ms validity limit on S3 (12-21 ms on the MinIO test); sharding reads and writes per session gave 3-8 ms at 3-8 shards. Sharding only the reads keeps p99 near 0.01 ms and lets reads of different shards overlap (aeiou's answers file shows up to 3 read-side ops in flight with 4 read lanes, and never more than 1 with one read lane).
 The timeline runs with order "run" so a GET that finds no object does not continue with a read on the failed handle. A seed object is written first to work around an aeiou 0.9 bug where an early ENOENT arrives before the order log exists.
 
 runner.py runs the AST, samples headroom, checks that results and data are on different filesystems, and writes telemetry.json.
@@ -96,7 +96,7 @@ runner.py runs the AST, samples headroom, checks that results and data are on di
 score.py, from telemetry only:
 - M1: p5 of recompute_ms / hydration_ms over warm turns fetching >= 8192 tokens; recompute comes from the prefill curve stored in the plan. Fewer than 100 such turns: UNSCORED.
 - M5: p95 hydration of warm turns fetching 8k-64k tokens <= 1000 ms.
-- M4: planned GETs minus reads aeiou completed, over planned GETs <= 1%. A GET whose open finds no object is never read. (The order log's errno labels proved unreliable, so they are not used.)
+- M4: planned GETs minus reads aeiou completed, over planned GETs <= 1%. A GET whose open finds no object is never read. Per turn, runner.py matches planned GET opens to aeiou's answers file (order/*.answers: path XXH3-64, issued/done time, op kind, present flag) by path and order, and score.py reports turns with misses, their fraction, and the worst turn.
 - M2: timeline lag against elapsed time, keep-up >= 0.95.
 - M3: staging would-be drops <= 1%.
 - INVALID: headroom gate tripped, fs_separation failed, or aeiou invalidated the run for host lateness. FAIL: a storage gate missed while the client was healthy.

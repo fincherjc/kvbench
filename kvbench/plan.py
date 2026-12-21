@@ -5,17 +5,19 @@ A plan is <name>.ast.json (an aeiou 0.9 abstract) plus <name>.plan.json (what kv
 score it: every turn's hydration group, the planned op order, object counts and bytes).
 
 Lanes (open loop)
-  read lane                at each turn: lookups (stat/HEAD), then GETs of the planned hits, all
+  read lanes               at each turn: lookups (stat/HEAD), then GETs of the planned hits, all
                            inside one measured group "h<rid>" so aeiou reports that turn's
-                           hydration time D. All sessions share this lane, in scheduled order.
+                           hydration time D. Sessions are sharded over --read-lanes lanes
+                           (default 4) by crc32(session id) % read_lanes, so reads of sessions on
+                           different shards overlap. The shard depends only on the session id.
   write lane               PUTs at their scheduled times, on their own lane so a slow write
                            never delays a read. All sessions share this lane.
   delete lane              capacity evictions (unlink) at del_t_ms
 
-  One lane per role, not per session: with a lane per session, concurrent lanes touch the same
-  objects, aeiou makes an op wait for another lane's op on its path (timeline edge waits), and on
-  S3 those waits pushed host lateness p99 past aeiou's 10 ms validity limit. Role lanes keep the
-  edge waits at zero. The cost is that reads of different sessions do not overlap each other.
+  Writes stay on one lane. One lane per session for reads and writes made many lanes touch the
+  same objects, and on S3 host lateness p99 rose past aeiou's 10 ms validity limit (12-21 ms).
+  Measured on the MinIO test: sharding reads and writes per session gives p99 3-8 ms at 3-8
+  shards; sharding only reads keeps p99 at about 12 us even with one read lane per session.
 
 Objects
   one object = one chunk of one TP rank; a block = objects_per_block_per_rank x tp objects
@@ -52,6 +54,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import prefill  # noqa: E402
+import zlib
 
 PLAN_VERSION = 1
 AST_VERSION = "0.36"
@@ -152,7 +155,7 @@ def _resolve_curve(meta, path=None):
 
 # ---------------------------------------------------------------- compile
 def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="posix", run_id="kvbench",
-                     speedup=1.0, object_bytes=None, read_only=False, lookups=True, write_style="native",
+                     speedup=1.0, object_bytes=None, read_lanes=4, read_only=False, lookups=True, write_style="native",
                      shards=None, mode="replay", prefill_path=None, duration_s=None, max_events=None):
     """Compile a schedule into <out>.ast.json + <out>.plan.json. mode: replay | cleanup | prepopulate."""
     out = Path(out)
@@ -163,6 +166,7 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
         raise SystemExit(f"schedule has tiers {tiers_of(meta)}; --tier {tier} is not one of them")
     obj_bytes = int(object_bytes or meta["object_bytes"])
     nsh = int(shards or shards_per_block(meta))
+    read_lanes = max(1, int(read_lanes or 1))
     speed = max(float(speedup), 1e-9)
     curve = _resolve_curve(meta, prefill_path)
     names = Names()
@@ -177,6 +181,8 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
             ns["protocol"] = "s3"
         namespaces[ns_of[t]] = ns
 
+    def shard(sid, r, write=False):
+        return zlib.crc32(str(sid).encode()) % read_lanes
     lanes: dict[tuple, list] = {}          # lane key -> [(time_ms, seq, [statements], tag)]
     seq = 0
     turns = {}
@@ -220,9 +226,11 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
             if reads:
                 info = turn_info(r, active, curve, meta)
                 info["tiers"] = sorted({t for t in active if r.get(f"get_{t}") or r.get(f"lookup_{t}")})
+                info["planned_gets"] = sum(len(r.get(f"get_{t}", [])) for t in active) * nsh
+                info["read_shard"] = shard(sid, r)
                 turns[r["rid"]] = info
                 g = f"h{r['rid']}"
-                add(("r",), r["t_ms"], [{"group": {"name": g, "measure": g, "body": reads}}],
+                add(("r", shard(sid, r)), r["t_ms"], [{"group": {"name": g, "measure": g, "body": reads}}],
                     [{"rid": r["rid"], "tier": None, "op": "group"}] + read_tags)
             if read_only:
                 continue
@@ -320,7 +328,7 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
         "plan_version": PLAN_VERSION, "mode": mode, "ast": ast_path.name, "schedule_dir": str(schedule_dir),
         "node": node, "run_id": run_id, "tiers": active, "protocol": protocol, "write_style": write_style,
         "read_only": read_only, "lookups": lookups, "speedup": speed, "object_bytes": obj_bytes,
-        "shards_per_block": nsh, "ops": ops, "lanes": len(lane_bodies),
+        "shards_per_block": nsh, "ops": ops, "lanes": len(lane_bodies), "read_lanes": read_lanes,
         "namespaces": {ns_of[t]: t for t in active},
         "turns": [turns[k] for k in sorted(turns)],
         "prefill": curve.info() if curve else {"source": f"linear {meta.get('prefill_tps')} tok/s from the schedule"},
@@ -348,6 +356,7 @@ def main(argv=None):
         c.add_argument("--speedup", type=float, default=1.0)
         c.add_argument("--object-bytes", type=int, default=None)
         c.add_argument("--shards-per-block", type=int, default=None)
+        c.add_argument("--read-lanes", type=int, default=4, help="concurrent read lanes; sessions sharded by crc32(session) %% N (default 4)")
         c.add_argument("--read-only", action="store_true")
         c.add_argument("--no-lookups", action="store_true")
         c.add_argument("--write-style", default="native", choices=["native", "staged"])
@@ -357,7 +366,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     p = compile_schedule(a.schedule, a.out, node=a.node, tier=a.tier, protocol=a.protocol, run_id=a.run_id,
                          speedup=a.speedup, object_bytes=a.object_bytes, read_only=a.read_only,
-                         lookups=not a.no_lookups, write_style=a.write_style, shards=a.shards_per_block,
+                         lookups=not a.no_lookups, write_style=a.write_style, shards=a.shards_per_block, read_lanes=a.read_lanes,
                          mode="replay" if a.cmd == "compile" else a.cmd, prefill_path=a.prefill, max_events=a.max_events,
                          duration_s=a.duration)
     print(json.dumps({k: p[k] for k in ("mode", "ast", "tiers", "ops", "lanes", "shards_per_block",

@@ -56,7 +56,8 @@ def load_gpus() -> dict[str, dict]:
     gpus = {}
     for fn in sorted(os.listdir(_GPU_DIR)):
         if fn.endswith(".json"):
-            d = json.load(open(os.path.join(_GPU_DIR, fn)))
+            with open(os.path.join(_GPU_DIR, fn)) as fh:
+                d = json.load(fh)
             d.setdefault("name", fn[:-5])
             d.setdefault("aliases", [])
             gpus[d["name"]] = d

@@ -110,6 +110,11 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
     misses = max(planned - executed, 0) if planned else 0
     raw = misses / planned if planned else 0.0
     m4_status = "pass" if raw <= g["raw_miss_max"] else "fail"
+    # per-turn M4: planned GET opens vs GET opens aeiou answered "present" (answers file), per turn
+    pt = [t for t in turns if t.get("planned_gets") and t.get("get_misses") is not None]
+    turn_fracs = [t["get_misses"] / t["planned_gets"] for t in pt]
+    turns_with_misses = sum(1 for t in pt if t["get_misses"] > 0)
+    worst = max(pt, key=lambda t: t["get_misses"] / t["planned_gets"], default=None)
     other_errors = 0   # aeiou fails the run on any error an op does not expect
 
     gates_out = {
@@ -119,7 +124,12 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
         "M2": {"status": m2_status, "keepup": round(keepup, 4), "gate": g["read_keepup_min"]},
         "M3": {"status": m3_status, "would_be_drops": drops, "drop_frac": round(drop_frac, 6), "gate": g["put_drop_max"]},
         "M4": {"status": m4_status, "raw_miss_frac": round(raw, 6), "planned_gets": planned, "get_misses": misses,
-               "gate": g["raw_miss_max"]},
+               "gate": g["raw_miss_max"],
+               "per_turn": {"turns": len(pt), "turns_with_misses": turns_with_misses,
+                            "frac_turns_with_misses": round(turns_with_misses / len(pt), 6) if pt else None,
+                            "worst_turn_miss_frac": round(max(turn_fracs), 6) if turn_fracs else None,
+                            "worst_turn_rid": worst["rid"] if worst else None,
+                            "mean_turn_miss_frac": round(sum(turn_fracs) / len(turn_fracs), 6) if turn_fracs else None}},
         "M5": {"status": m5_status, "hyd_p95_ms": None if m5_p95 is None else round(m5_p95, 3),
                "hyd_p50_ms": pct([t["hydration_ms"] for t in m5_turns], 50), "n": len(m5_turns),
                "gate_ms": g["resume_budget_ms"]},

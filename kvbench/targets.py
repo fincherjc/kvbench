@@ -31,7 +31,8 @@ def path(name: str) -> str:
 
 def parse(p: str) -> dict:
     out = {}
-    for raw in open(p):
+    with open(p) as fh:
+      for raw in fh:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue

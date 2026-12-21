@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+from pathlib import Path
 import os
 
 from report import compare_report, curve_report, load_value, run_report, sweep_report
@@ -25,7 +26,7 @@ def sched_of(logdir, override):
         return override
     p = os.path.join(logdir, "sched_dir")
     if os.path.exists(p):
-        return open(p).read().strip()
+        return Path(p).read_text().strip()
     return None
 
 
@@ -33,15 +34,15 @@ def analyze_one(a, logdir):
     sd = sched_of(logdir, a.sched)
     summary = {}
     if sd and os.path.exists(os.path.join(sd, "summary.json")):
-        summary = json.load(open(os.path.join(sd, "summary.json")))
+        summary = json.loads(Path(sd, "summary.json").read_text())
     elif os.path.exists(os.path.join(logdir, "schedule_summary.json")):
-        summary = json.load(open(os.path.join(logdir, "schedule_summary.json")))
+        summary = json.loads(Path(logdir, "schedule_summary.json").read_text())
     gates = {"margin_k": a.k, "margin_min_turns": a.min_turns, "resume_budget_ms": a.resume_budget_ms}
     res = score_telemetry(load_telemetry(logdir), summary, gates)
     res["logdir"] = logdir
     res["sched_dir"] = sd
-    json.dump(res, open(os.path.join(logdir, "result.json"), "w"), indent=2)
-    open(os.path.join(logdir, "report.md"), "w").write(run_report(res, os.path.basename(os.path.normpath(logdir))))
+    Path(logdir, "result.json").write_text(json.dumps(res, indent=2))
+    Path(logdir, "report.md").write_text(run_report(res, os.path.basename(os.path.normpath(logdir))))
     return res
 
 
@@ -62,7 +63,7 @@ def scale_ratio(results, storage_nodes, axis):
 def cmd_curve(a):
     levels = []
     for d in sorted(glob.glob(os.path.join(a.logs, "w*")), key=lambda p: int(os.path.basename(p)[1:])):
-        rows = [json.load(open(f)) for f in glob.glob(os.path.join(d, "node*", "ceiling.json"))]
+        rows = [json.loads(Path(f).read_text()) for f in glob.glob(os.path.join(d, "node*", "ceiling.json"))]
         if not rows:
             continue
         levels.append({"width": int(os.path.basename(d)[1:]), "hosts": len(rows),
@@ -71,9 +72,9 @@ def cmd_curve(a):
                        "headroom_passed": all(r["headroom_passed"] for r in rows)})
     knee = max(levels, key=lambda x: x["read_gbps"]) if levels else None
     out = {"levels": levels, "knee": knee, "peak_GBps": knee["read_gbps"] if knee else None}
-    json.dump(out, open(os.path.join(a.logs, "curve.json"), "w"), indent=2)
+    Path(a.logs, "curve.json").write_text(json.dumps(out, indent=2))
     md = curve_report(out)
-    open(os.path.join(a.logs, "curve.md"), "w").write(md)
+    Path(a.logs, "curve.md").write_text(md)
     print(md)
 
 
@@ -104,7 +105,7 @@ def main():
         return cmd_curve(a)
     if a.cmd == "run":
         res = analyze_one(a, a.logs)
-        print(open(os.path.join(a.logs, "report.md")).read())
+        print(Path(a.logs, "report.md").read_text())
         print(f"VERDICT {res['verdict']}")
         return
     results = [analyze_one(a, d) for d in a.runs]
@@ -115,7 +116,7 @@ def main():
         axis = "sessions" if len({r["sched_dir"] for r in results}) > 1 else "speed"
         results.sort(key=lambda r: load_value(r, axis))
         md = sweep_report(results, scale_ratio(results, a.storage_nodes, axis), a.name, axis)
-    open(out, "w").write(md)
+    Path(out).write_text(md)
     print(md)
     print(f"wrote {out}")
 

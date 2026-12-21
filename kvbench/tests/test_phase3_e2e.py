@@ -136,7 +136,7 @@ class TestPhase3E2E(unittest.TestCase):
             ast_path,
             protocol="posix",
             run_id="posix_e2e",
-            speedup=1000.0,
+            speedup=50.0,
             object_bytes=65536,
             shards=1,
             max_events=1200,
@@ -294,6 +294,9 @@ class TestPhase3E2E(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
 
     # ------------------------------------------------------------------
     # 3. End-to-End Shape Invariance via aeiou (2x512 GiB vs 8x128 GiB)
@@ -311,11 +314,11 @@ class TestPhase3E2E(unittest.TestCase):
         ast_b = self.tmp / "shape_8x128"
         man_a = plan.compile_schedule(
             sched_2x512, ast_a, protocol="posix", run_id="shape_a",
-            speedup=1000.0, object_bytes=65536, shards=1, max_events=1200,
+            speedup=50.0, object_bytes=65536, shards=1, max_events=1200,
         )
         man_b = plan.compile_schedule(
             sched_8x128, ast_b, protocol="posix", run_id="shape_b",
-            speedup=1000.0, object_bytes=65536, shards=1, max_events=1200,
+            speedup=50.0, object_bytes=65536, shards=1, max_events=1200,
         )
         self.assertEqual(man_a["ops"], man_b["ops"])
         self.assertGreater(man_a["ops"]["put"], 0)
@@ -445,8 +448,158 @@ class TestPhase3E2E(unittest.TestCase):
         self.assertEqual(g["M4"]["planned_gets"], manifest["ops"]["get"])
         self.assertEqual(g["M4"]["get_misses"], manifest["ops"]["get"] - tel["by_kind"]["read"])
         self.assertEqual(scored["verdict"], "PASS", scored["why"])
+        # per-turn M4 from aeiou's answers file
+        self.assertEqual(tel["per_turn_gets"], {"unknown_open_answers": 0, "mismatched_paths": 0})
+        with_gets = [t for t in tel["turns"] if t["planned_gets"] > 0]
+        self.assertTrue(all(t["completed_gets"] is not None for t in with_gets))
+        self.assertEqual(sum(t["planned_gets"] for t in with_gets), manifest["ops"]["get"])
+        self.assertEqual(sum(t["completed_gets"] for t in with_gets), tel["by_kind"]["read"])
+        self.assertEqual(sum(t["get_misses"] for t in with_gets), g["M4"]["get_misses"])
+        ptm = g["M4"]["per_turn"]
+        self.assertEqual(ptm["turns"], len(with_gets))
+        self.assertEqual(ptm["turns_with_misses"], sum(1 for t in with_gets if t["get_misses"] > 0))
+        self.assertAlmostEqual(ptm["worst_turn_miss_frac"],
+                               max(t["get_misses"] / t["planned_gets"] for t in with_gets), places=6)
+        print(f"\n[per-turn M4] turns={ptm['turns']} with_misses={ptm['turns_with_misses']} "
+              f"worst={ptm['worst_turn_miss_frac']} rid={ptm['worst_turn_rid']}")
         print(f"\n[per-turn] M1 n={g['M1']['n']} p5={g['M1']['margin_p5']}  "
               f"M5 n={g['M5']['n']} p95={g['M5']['hyd_p95_ms']} ms  M4 miss={g['M4']['raw_miss_frac']}")
+
+    # ------------------------------------------------------------------
+    # 7. Session-sharded read lanes: overlap in the plan and in real execution;
+    #    MinIO S3 still PASS with low host lateness
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _read_lanes(ast: dict) -> list[list[int]]:
+        body = ast["actors"]["client"]["body"][0]["timeline"]["body"]
+        lanes = []
+        for s in body:
+            if "parallel" in s:
+                lanes = [c["cond"]["then"] for c in s["parallel"]["body"]]
+        out = []
+        for lane in lanes:
+            rids = [int(g["group"]["measure"][1:]) for g in lane
+                    if "group" in g and str(g["group"].get("measure", "")).startswith("h")]
+            if rids:
+                out.append(rids)
+        return out
+
+    @staticmethod
+    def _read_overlap_ms(results_dir: str) -> tuple[float, int]:
+        """Time during which >= 2 read-side ops (stat / RDONLY open) were in flight, from aeiou's
+        answers file (issued/done wall clock per judged op). A lane issues its next op only after
+        the previous one completes, so overlap means different read lanes ran concurrently."""
+        import struct
+        f = next((Path(results_dir) / "order").glob("*.answers"))
+        b = f.read_bytes()
+        data = b[b.index(b"\n") + 1:]
+        ev = []
+        for i in range(0, len(data) - 31, 32):
+            _, iss, done, kind, _ = struct.unpack_from("<QqqBB", data, i)
+            if kind in (0, 1):
+                ev += [(iss, 1), (done, -1)]
+        ev.sort()
+        cur = 0
+        last = None
+        ov = 0
+        mx = 0
+        for t, d in ev:
+            if last is not None and cur >= 2:
+                ov += t - last
+            cur += d
+            mx = max(mx, cur)
+            last = t
+        return ov / 1e6, mx
+
+    def test_07_session_sharded_read_lanes_overlap_and_s3_pass(self) -> None:
+        import zlib
+        sched_dir = self.tmp / "sched_shard"
+        summary = _build_schedule(sched_dir, client_ram_gib="2x0.04", vnodes=4, dram_alpha=0.05, tiers="shared")
+        plans = {}
+        for rl in (1, 4):
+            prefix = self.tmp / f"shard{rl}"
+            plan.compile_schedule(sched_dir, prefix, protocol="s3", run_id="shard", speedup=1.0,
+                                  object_bytes=65536, shards=1, max_events=1200, write_style="staged",
+                                  read_lanes=rl)
+            ast = json.loads(prefix.with_name(prefix.name + ".ast.json").read_text())
+            pj = json.loads(prefix.with_name(prefix.name + ".plan.json").read_text())
+            plans[rl] = (prefix, ast, pj)
+        self.assertEqual(len(self._read_lanes(plans[1][1])), 1)
+        lanes4 = self._read_lanes(plans[4][1])
+        self.assertGreaterEqual(len(lanes4), 2, "sessions must spread over several read lanes")
+        sid_of = {t["rid"]: t["sid"] for t in plans[4][2]["turns"]}
+        shard_of_sid = {}
+        for i, rids in enumerate(lanes4):
+            for rid in rids:
+                shard_of_sid.setdefault(sid_of[rid], set()).add(i)
+        self.assertTrue(all(len(v) == 1 for v in shard_of_sid.values()), "a session stays on one read lane")
+        self.assertGreaterEqual(len({next(iter(v)) for v in shard_of_sid.values()}), 2)
+        for t in plans[4][2]["turns"]:
+            self.assertEqual(t["read_shard"], zlib.crc32(str(t["sid"]).encode()) % 4)
+
+        # (a) real execution on POSIX: overlap with 4 read lanes, none with 1
+        overlap = {}
+        for rl in (1, 4):
+            prefix = self.tmp / f"pshard{rl}"
+            plan.compile_schedule(sched_dir, prefix, protocol="posix", run_id="pshard", speedup=1.0,
+                                  object_bytes=65536, shards=1, max_events=1200, read_lanes=rl)
+            data = self.tmp / f"pshard_data{rl}"
+            data.mkdir()
+            tel = runner.run_plan(prefix, self.tmp / f"pshard_out{rl}", self.res_tmp / f"pshard{rl}",
+                                  root=self.tmp / f"pshard_root{rl}", endpoints=[f"kv_shared={data}"],
+                                  aeiou_bin=str(AEIOU_BIN))
+            overlap[rl] = self._read_overlap_ms(tel["results_dir"])
+        self.assertEqual(overlap[1][1], 1, f"one read lane must not overlap reads: {overlap}")
+        self.assertGreaterEqual(overlap[4][1], 2, f"sharded read lanes must overlap: {overlap}")
+        self.assertGreater(overlap[4][0], 0.0)
+
+        # (b) MinIO S3 with the default 4 read lanes
+        self.assertTrue(MINIO_BIN.is_file(), f"missing MinIO binary at {MINIO_BIN}")
+        port = _free_port()
+        minio_data = self.tmp / "minio_shard"
+        minio_data.mkdir()
+        env = os.environ.copy()
+        env["MINIO_ROOT_USER"] = "minioadmin"
+        env["MINIO_ROOT_PASSWORD"] = "minioadminpass"
+        proc = subprocess.Popen([str(MINIO_BIN), "server", str(minio_data), "--address", f"127.0.0.1:{port}"],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            endpoint_url = f"http://127.0.0.1:{port}"
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen(f"{endpoint_url}/minio/health/live", timeout=1) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.15)
+            _sigv4_put_bucket(endpoint_url, "kvbench", "minioadmin", "minioadminpass")
+            os.environ.update({"AWS_ENDPOINT_URL": endpoint_url, "AWS_ACCESS_KEY_ID": "minioadmin",
+                               "AWS_SECRET_ACCESS_KEY": "minioadminpass", "AWS_REGION": "us-east-1",
+                               "AWS_ALLOW_HTTP": "true"})
+            prefix = plans[4][0]
+            tel = runner.run_plan(prefix, self.tmp / "s3_shard_out", self.res_tmp / "s3_shard",
+                                  root=self.tmp / "s3_shard_root", endpoints=["kv_shared=s3://kvbench/shard"],
+                                  s3_mode="async", object_direct_put=True, aeiou_bin=str(AEIOU_BIN))
+            scored = score.score_aeiou_run(tel, schedule_summary=summary)
+            s3_overlap = self._read_overlap_ms(tel["results_dir"])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        self.assertEqual(scored["verdict"], "PASS", scored["why"])
+        self.assertFalse(tel["host_lateness_invalid"])
+        self.assertLess(tel["lateness"]["p99_ms"], 10.0)
+        self.assertTrue(tel["object_direct_put"])
+        self.assertEqual(tel["object_copy_objects"], 0)
+        self.assertGreaterEqual(s3_overlap[1], 2, f"S3 reads must overlap across read lanes: {s3_overlap}")
+        print(f"\n[read lanes] POSIX overlap ms/max-in-flight: 1 lane {overlap[1]}, 4 lanes {overlap[4]}; "
+              f"S3 4 lanes {s3_overlap}; S3 lateness p99 {tel['lateness']['p99_ms']} ms; verdict {scored['verdict']}")
 
 
 if __name__ == "__main__":

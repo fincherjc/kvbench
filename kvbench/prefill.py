@@ -69,7 +69,8 @@ class Curve:
 
 
 def load(path: str) -> Curve:
-    d = json.load(open(path))
+    with open(path) as fh:
+        d = json.load(fh)
     kind = d.get("kind", "parametric")
     cv = Curve(model=d["model"], gpu=normalize_gpu(d["gpu"]), tp=d.get("tp"), dtype=d.get("dtype"),
                kind=kind, calibrated=bool(d.get("calibrated", False)), source=d.get("source", ""),
@@ -161,12 +162,14 @@ def main():
             i = c.info()
             print(f"{i['path']:42} {str(c.tp):>3} {str(c.calibrated):>10} {str(i['tok_s_at_32k']):>10}")
         return
-    pts = sorted((float(r["context_tokens"]), float(r["prefill_s"])) for r in csv.DictReader(open(a.csv)))
+    with open(a.csv) as fh:
+        pts = sorted((float(r["context_tokens"]), float(r["prefill_s"])) for r in csv.DictReader(fh))
     ca, cb, cc = fit(pts)
     out = {"model": a.model, "gpu": normalize_gpu(a.gpu), "tp": a.tp, "dtype": a.dtype, "kind": "parametric",
            "overhead_s": ca, "s_per_token": cb, "s_per_token2": cc, "source": a.source, "calibrated": True,
            "note": f"fit of {len(pts)} measured points: " + ", ".join(f"{int(x)}:{y:g}s" for x, y in pts)}
-    json.dump(out, open(a.out, "w"), indent=2)
+    with open(a.out, "w") as fh:
+        json.dump(out, fh, indent=2)
     print(json.dumps(out, indent=2))
 
 

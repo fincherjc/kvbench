@@ -75,7 +75,8 @@ class LRU(collections.OrderedDict):
 def read_sessions(path):
     sessions = collections.OrderedDict()
     opener = gzip.open if path.endswith(".gz") else open
-    for line in opener(path, "rt"):
+    with opener(path, "rt") as fh:
+      for line in fh:
         if line.strip():
             r = json.loads(line)
             sessions.setdefault(r["session_id"], []).append(r)
@@ -453,7 +454,7 @@ def build(a):
                           "(time_ms, vnode, tier, op, block, bytes), sorted; independent of physical hosts",
         }
         summary["records_per_host"] = [sum(1 for r in all_recs if r["node"] == h) for h in range(phys_hosts)]
-    json.dump(summary, open(os.path.join(a.out, "summary.json"), "w"), indent=2)
+    Path(a.out, "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if not summary["gpu_feasibility"]["feasible"]:
         print(f"WARNING: peak GPU prefill demand is {gpu_peak:.0%} of fleet capacity: no real fleet of "
@@ -482,9 +483,9 @@ def remap(a):
             f.write(json.dumps({"meta": meta}) + "\n")
             f.writelines(json.dumps(r) + "\n" for r in rows)
     if (src / "summary.json").exists():
-        s = json.load(open(src / "summary.json"))
+        s = json.loads((src / "summary.json").read_text())
         s["meta"] = meta
-        json.dump(s, open(out / "summary.json", "w"), indent=2)
+        (out / "summary.json").write_text(json.dumps(s, indent=2))
     print(f"remapped {len(files)} -> {a.targets} nodes in {out}")
 
 

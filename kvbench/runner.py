@@ -28,6 +28,9 @@ REPO_ROOT = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import struct
+
+import xxh3  # noqa: E402
 import headroom as headroom_mod  # noqa: E402
 
 
@@ -97,6 +100,102 @@ def run_aeiou(ast: Path, results_prefix: Path, *, endpoints: list[str], root: Pa
     return {"lateness_invalid": lateness_invalid, "cmd": cmd, "wall_s": wall, "results_dir": rdir, "report": report or {}, "bin": str(binary)}
 
 
+# ---------------------------------------------------------------- per-turn GET answers
+def planned_get_opens(ast: dict) -> list[tuple[int, str]]:
+    """(rid, path) of every planned GET open, in each path's planned order."""
+    body = ast["actors"]["client"]["body"][0]["timeline"]["body"]
+    lanes = []
+    for s in body:
+        if "parallel" in s:
+            lanes = [c["cond"]["then"] if "cond" in c else c for c in s["parallel"]["body"]]
+            break
+    else:
+        lanes = [body]
+    events = []   # (planned_ns, lane, order, rid, path)
+    order = 0
+    for li, lane in enumerate(lanes):
+        clock = 0
+        env = {}
+        rid = None
+
+        def walk(stmts):
+            nonlocal clock, rid, order
+            for s in stmts:
+                k = next(iter(s))
+                if k == "compute":
+                    clock += int(s[k]["ns"])
+                elif k == "let":
+                    o = s[k]["value"]["object"]
+                    env[s[k]["name"]] = o
+                elif k == "group":
+                    m = str(s[k].get("measure", ""))
+                    prev = rid
+                    if m.startswith("h") and m[1:].isdigit():
+                        rid = int(m[1:])
+                    walk(s[k]["body"])
+                    rid = prev
+                elif k == "open" and rid is not None and "RDONLY" in s[k].get("flags", []):
+                    o = env[s[k]["file"]["ref"]]
+                    f = o["fields"]
+                    tier = o["namespace"].removeprefix("kv_")
+                    order += 1
+                    events.append((clock, li, order, rid, f"{tier}/{f['run_id']}_{f['key']}.{f['ext']}"))
+                elif k in ("cond",):
+                    walk(s[k].get("then", []))
+        walk(lane)
+    events.sort()
+    return [(e[3], e[4]) for e in events]
+
+
+def read_answers(results_dir: Path) -> list[tuple[int, int, int, bool]] | None:
+    files = sorted((Path(results_dir) / "order").glob("*.answers")) if results_dir else []
+    if not files:
+        return None
+    out = []
+    for fp in files:
+        b = fp.read_bytes()
+        data = b[b.index(b"\n") + 1:]
+        for i in range(0, len(data) - 31, 32):
+            name, issued, done, kind, present = struct.unpack_from("<QqqBB", data, i)
+            out.append((issued, name, kind, bool(present)))
+    return out
+
+
+def per_turn_gets(ast_path: Path, results_dir: Path) -> dict | None:
+    """Per turn: planned GET opens and GET opens aeiou answered present, from the answers file."""
+    answers = read_answers(results_dir)
+    if answers is None:
+        return None
+    planned = planned_get_opens(json.loads(Path(ast_path).read_text()))
+    by_path: dict[str, list[int]] = {}
+    hashes: dict[int, str] = {}
+    for rid, path in planned:
+        by_path.setdefault(path, []).append(rid)
+        if len(path) <= 128:
+            hashes[xxh3.xxh3_64(path.encode())] = path
+    opens: dict[str, list[tuple[int, bool]]] = {}
+    unknown = 0
+    for issued, name, kind, present in answers:
+        if kind != 1:
+            continue
+        path = hashes.get(name)
+        if path is None:
+            unknown += 1
+            continue
+        opens.setdefault(path, []).append((issued, present))
+    per_turn: dict[int, dict] = {}
+    mismatched_paths = 0
+    for path, rids in by_path.items():
+        recs = sorted(opens.get(path, []))
+        if len(recs) != len(rids):
+            mismatched_paths += 1
+        for rid, (_, present) in zip(rids, recs):
+            t = per_turn.setdefault(rid, {"answered_gets": 0, "present_gets": 0})
+            t["answered_gets"] += 1
+            t["present_gets"] += int(present)
+    return {"per_turn": per_turn, "unknown_open_answers": unknown, "mismatched_paths": mismatched_paths}
+
+
 def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoints: list[str], root: Path | None = None,
              s3_mode=None, object_direct_put=False, posix_mode=None, clean=True, drop_caches=False,
              aeiou_bin=None, node=0, headroom_interval_s=0.5, nic_iface=None, timeout_s=3600.0) -> dict:
@@ -132,11 +231,17 @@ def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoint
     tl = res.get("timeline") or {}
     groups = tl.get("groups") or {}
 
+    gets = per_turn_gets(ast, run["results_dir"]) if plan["mode"] == "replay" else None
     turns = []
     for t in plan.get("turns", []):
         g = groups.get(f"h{t['rid']}")
         row = dict(t)
         row["hydration_ms"] = _ms(g["max_ns"]) if g and g.get("count") else None
+        pt = (gets or {}).get("per_turn", {}).get(t["rid"])
+        if t.get("planned_gets") is not None:
+            row["completed_gets"] = pt["present_gets"] if pt else (0 if gets else None)
+            row["get_misses"] = (max(t["planned_gets"] - row["completed_gets"], 0)
+                                if row["completed_gets"] is not None else None)
         row["margin"] = (round(t["recompute_s"] * 1000.0 / row["hydration_ms"], 4)
                          if row["hydration_ms"] and t.get("recompute_s") is not None else None)
         turns.append(row)
@@ -161,6 +266,7 @@ def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoint
         "store_groups": {k: {"count": v.get("count"), "p95_ms": _ms(v.get("p95_ns"))}
                          for k, v in groups.items() if k.startswith("store_")},
         "turns": turns,
+        "per_turn_gets": None if gets is None else {k: gets[k] for k in ("unknown_open_answers", "mismatched_paths")},
         "plan_ops": plan["ops"], "speedup": plan["speedup"], "prefill": plan.get("prefill"),
         "storage_io_fingerprint": plan.get("storage_io_fingerprint"),
         "aeiou_verdict": report.get("verdict"), "host_lateness_invalid": run["lateness_invalid"], "headroom": hr,
@@ -250,7 +356,8 @@ def run_host(a) -> dict:
     p = plan_mod.compile_schedule(a.schedule, prefix, node=a.node, tier=a.tier, protocol=proto, run_id=a.run_id,
                                   speedup=a.speedup, read_only=a.read_only, write_style=a.write_style,
                                   mode=a.mode, prefill_path=a.prefill, duration_s=a.duration,
-                                  shards=a.shards_per_block, max_events=a.max_events)
+                                  shards=a.shards_per_block, max_events=a.max_events,
+                                  read_lanes=a.read_lanes)
     results = Path(a.results_prefix or (Path(os.environ.get("KVBENCH_RESULTS", "/dev/shm/kvbench-results")) / f"node{a.node}"))
     results.parent.mkdir(parents=True, exist_ok=True)
     tel = run_plan(prefix, out, results, endpoints=eps, s3_mode=mode if proto == "s3" else None,
@@ -300,6 +407,7 @@ def main(argv=None) -> int:
     h.add_argument("--write-style", default="native", choices=["native", "staged"])
     h.add_argument("--prefill")
     h.add_argument("--duration", type=float)
+    h.add_argument("--read-lanes", type=int, default=4)
     h.add_argument("--shards-per-block", type=int)
     h.add_argument("--max-events", type=int)
     h.add_argument("--results-prefix")

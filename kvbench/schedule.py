@@ -36,6 +36,9 @@ import random
 import zlib
 from pathlib import Path
 
+import traces
+import vnodes
+
 from models import (GiB, MODELS, TRACE_BLOCK_TOKENS, kv_bytes_per_token, node_kv_capacity,
                     normalize_gpu, object_bytes)
 
@@ -145,18 +148,40 @@ def build(a):
         raise SystemExit("use either --arrival-rate (session mode) or --node-input-tps (rate mode)")
 
     gpu = normalize_gpu(a.gpu)
-    if a.hosts:
-        gpus_per_node = a.hosts * a.tp / a.nodes
-    elif a.fleet_gpus:
-        gpus_per_node = a.fleet_gpus / a.nodes
+    vnode_mode = a.client_ram_gib is not None
+    if vnode_mode:
+        # virtual-node tiering: the simulation runs over V virtual inference nodes, one GPU server
+        # each; --nodes / --hosts only describe the physical fleet in the legacy mode
+        if a.dram_kv_gib is not None:
+            raise SystemExit("--dram-kv-gib and --client-ram-gib both size DRAM; give one")
+        gpus_per_node = float(a.tp)
+        sim_nodes = a.vnodes
+        cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
+        hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
+        topo = vnodes.topology(a.client_ram_gib, a.vnodes, a.dram_alpha, hbm_gib, a.placement)
+        dram_gib = topo["dram_kv_gib_per_vnode"]
+        hosts = float(sim_nodes)                   # simulated GPU servers = virtual nodes
+        local_gib = a.local_cap_gib or 0           # per virtual node
+        phys_hosts = topo["physical_hosts"]
+        place = topo["vnode_to_host"]
     else:
-        gpus_per_node = a.gpus_per_node or a.tp
-    hosts = gpus_per_node * a.nodes / a.tp
-    hosts_per_node = gpus_per_node / a.tp
-    cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
-    hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
-    dram_gib = a.dram_kv_gib if a.dram_kv_gib is not None else cap["dram_kv_gib"]
-    local_gib = (a.local_cap_gib or 0) * hosts_per_node          # per client node
+        if a.vnodes is not None or a.placement is not None:
+            raise SystemExit("--vnodes / --placement need --client-ram-gib")
+        if a.hosts:
+            gpus_per_node = a.hosts * a.tp / a.nodes
+        elif a.fleet_gpus:
+            gpus_per_node = a.fleet_gpus / a.nodes
+        else:
+            gpus_per_node = a.gpus_per_node or a.tp
+        sim_nodes = a.nodes
+        hosts = gpus_per_node * a.nodes / a.tp
+        hosts_per_node = gpus_per_node / a.tp
+        cap = node_kv_capacity(gpu, a.model, a.tp, gpus_per_node, a.weight_bytes)
+        hbm_gib = a.hbm_kv_gib if a.hbm_kv_gib is not None else cap["hbm_kv_gib"]
+        dram_gib = a.dram_kv_gib if a.dram_kv_gib is not None else cap["dram_kv_gib"]
+        local_gib = (a.local_cap_gib or 0) * hosts_per_node          # per client node
+        phys_hosts = a.nodes
+        place = list(range(a.nodes))
     blk_bytes = kv_bytes_per_token(a.model, a.kv_bytes) * TRACE_BLOCK_TOKENS
     nblk = lambda gib: max(1, int(gib * GiB // blk_bytes))
     prefill_tps, prefill_src = (a.prefill_tps, "--prefill-tps") if a.prefill_tps else \
@@ -165,7 +190,12 @@ def build(a):
     # ---- sessions and timeline ----
     if a.arrival_rate and a.duration_s and not a.sessions:
         a.sessions = math.ceil(a.arrival_rate * a.duration_s)
-    items = pick_sessions(read_sessions(a.trace), a.sessions, rng)
+    trace_format = getattr(a, "trace_format", "auto") or "auto"
+    if trace_format in ("auto", "aiperf", "mooncake") and             (trace_format != "auto" or traces.detect_format(a.trace) == "aiperf"):
+        sessions_in, trace_format = read_sessions(a.trace), "aiperf"
+    else:
+        trace_format, _, sessions_in = traces.schedule_sessions(a.trace, trace_format)
+    items = pick_sessions(sessions_in, a.sessions, rng)
     starts = None
     if a.arrival_rate:
         t, starts = 0.0, []
@@ -181,7 +211,7 @@ def build(a):
     span_ms = max(1.0, turns[-1]["t_ms"] - t0)
     scale = 1.0
     if a.node_input_tps > 0:
-        scale = (sum(x["isl"] for x in turns) / a.nodes / (span_ms / 1000)) / a.node_input_tps
+        scale = (sum(x["isl"] for x in turns) / sim_nodes / (span_ms / 1000)) / a.node_input_tps
     duration_s = span_ms * scale / 1000
     warm_ms, warm_end_ms = a.warmup_frac * duration_s * 1000, math.inf
     if a.arrival_rate:
@@ -196,10 +226,10 @@ def build(a):
         warm_ms, warm_end_ms = min(life, 0.5 * arrivals_end), arrivals_end
 
     # ---- tiers ----
-    H = [LRU(nblk(hbm_gib)) for _ in range(a.nodes)]
-    D = [LRU(nblk(dram_gib) if dram_gib > 0 else 0) for _ in range(a.nodes)]
-    L = [LRU(nblk(local_gib)) for _ in range(a.nodes)] if use_local else None
-    Lav = [dict() for _ in range(a.nodes)] if use_local else None
+    H = [LRU(nblk(hbm_gib)) for _ in range(sim_nodes)]
+    D = [LRU(nblk(dram_gib) if dram_gib > 0 else 0) for _ in range(sim_nodes)]
+    L = [LRU(nblk(local_gib)) for _ in range(sim_nodes)] if use_local else None
+    Lav = [dict() for _ in range(sim_nodes)] if use_local else None
     S = LRU(nblk(a.shared_cap_gib) if a.shared_cap_gib else 10 ** 15) if use_shared else None
     Sav = {} if use_shared else None
     vis = float(a.store_visibility_ms)
@@ -222,8 +252,18 @@ def build(a):
         "prefill_tps": prefill_tps, "prefill_source": prefill_src, "decode_tps": a.decode_tps,
         "trace": os.path.basename(a.trace), "sessions": len(items), "seed": a.seed,
     }
+    if vnode_mode:
+        # node<p>.jsonl files are physical hosts; records keep their virtual node in "vnode"
+        meta.update(nodes=phys_hosts, hosts=phys_hosts, gpus_per_node=gpus_per_node,
+                    local_cap_gib_per_node=round(local_gib, 3), topology=topo,
+                    trace_format=trace_format, trace_sha256=traces.sha256_file(a.trace))
+    elif trace_format != "aiperf":
+        meta.update(trace_format=trace_format, trace_sha256=traces.sha256_file(a.trace))
     os.makedirs(a.out, exist_ok=True)
-    outs = [open(os.path.join(a.out, f"node{n}.jsonl"), "w") for n in range(a.nodes)]
+    for old in Path(a.out).glob("node*.jsonl"):
+        old.unlink()
+    outs = [open(os.path.join(a.out, f"node{n}.jsonl"), "w") for n in range(phys_hosts)]
+    all_recs = []
     for f in outs:
         f.write(json.dumps({"meta": meta}) + "\n")
 
@@ -269,7 +309,7 @@ def build(a):
             put_shared(b, when, rec)
 
     for rid, x in enumerate(turns):
-        n = zlib.crc32(x["sid"].encode()) % a.nodes if a.routing == "sticky" else rng.randrange(a.nodes)
+        n = zlib.crc32(x["sid"].encode()) % sim_nodes if a.routing == "sticky" else rng.randrange(sim_nodes)
         t = (x["t_ms"] - t0) * scale
         before = ops.copy()
         rec = {"rid": rid, "sid": x["sid"], "t_ms": round(t, 3), "warm": warm_ms <= t <= warm_end_ms, "isl": x["isl"],
@@ -316,7 +356,12 @@ def build(a):
         rec.update(hit_hbm=hh * TRACE_BLOCK_TOKENS, hit_dram=hd * TRACE_BLOCK_TOKENS,
                    hit_local=hl * TRACE_BLOCK_TOKENS, hit_shared=hs * TRACE_BLOCK_TOKENS,
                    recompute=len(recompute) * TRACE_BLOCK_TOKENS, node=n)
-        outs[n].write(json.dumps(rec) + "\n")
+        if vnode_mode:
+            rec["vnode"] = n
+            rec["node"] = place[n]
+        outs[place[n]].write(json.dumps(rec) + "\n")
+        if vnode_mode:
+            all_recs.append(rec)
         tok.update(hbm=hh, dram=hd, local=hl, shared=hs, recompute=len(recompute))
         ops.update(lookup_local=len(rec["lookup_local"]), lookup_shared=len(rec["lookup_shared"]),
                    get_local=hl, get_shared=hs, resumes=bool(hl or hs))
@@ -376,6 +421,15 @@ def build(a):
             "read_GBps": round(gb(wops["get_shared"]) / win_s, 3), "write_GBps": round(gb(wops["put_shared"]) / win_s, 3),
             "evict_blocks_per_s": round(wops["del_shared"] / win_s, 2),
             "ops_blocks": {k: ops[f"{k}_shared"] for k in ("lookup", "get", "put", "del")}}
+    if vnode_mode:
+        summary["topology"] = topo
+        summary["storage_io_fingerprint"] = {
+            "sha256": vnodes.fingerprint(all_recs, meta),
+            "ops": len(vnodes.io_stream(all_recs, meta)),
+            "definition": "sha256 over every storage-tier lookup/get/put/delete as "
+                          "(time_ms, vnode, tier, op, block, bytes), sorted; independent of physical hosts",
+        }
+        summary["records_per_host"] = [sum(1 for r in all_recs if r["node"] == h) for h in range(phys_hosts)]
     json.dump(summary, open(os.path.join(a.out, "summary.json"), "w"), indent=2)
     print(json.dumps(summary, indent=2))
     if not summary["gpu_feasibility"]["feasible"]:
@@ -415,7 +469,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="trace -> per-node schedules")
-    b.add_argument("--trace", required=True, help="AIPerf/Mooncake-style JSONL with hash_ids")
+    b.add_argument("--trace", required=True, help="AIPerf/Mooncake-style JSONL with hash_ids (or another "
+                                                  "format, see --trace-format)")
+    b.add_argument("--trace-format", choices=list(traces.FORMATS), default="auto",
+                   help="input trace format (default auto-detect; AIPerf/Mooncake read as before)")
     b.add_argument("--model", required=True, choices=list(MODELS))
     b.add_argument("--gpu", required=True, help="GPU template (gpuprofiles/*.json)")
     b.add_argument("--tp", type=int, default=8, help="tensor parallel size = GPUs per server = objects per chunk")
@@ -455,6 +512,14 @@ def main():
                    help="GPU server prefill tok/s (default from the prefill curve at 32k)")
     b.add_argument("--decode-tps", type=float, default=60)
     b.add_argument("--seed", type=int, default=1)
+    g = b.add_argument_group("virtual-node tiering (client-memory-scaled, shape-invariant)")
+    g.add_argument("--client-ram-gib", default=None,
+                   help="usable RAM per physical client host, e.g. 512,512 or 8x128; enables virtual-node mode")
+    g.add_argument("--dram-alpha", type=float, default=0.5,
+                   help="simulated DRAM KV = alpha x aggregate client RAM (default 0.5)")
+    g.add_argument("--vnodes", type=int, default=None, help="fixed virtual inference node count V")
+    g.add_argument("--placement", default=None,
+                   help="virtual node -> physical host: 'mod' (default, v %% P) or V comma-separated host indices")
     b.add_argument("--out", required=True)
     r = sub.add_parser("remap", help="same shared-tier workload on a different client count")
     r.add_argument("--src", required=True)

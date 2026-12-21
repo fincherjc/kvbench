@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Compile kvbench schedules (node*.jsonl + summary.json) into aeiou timeline plans.
+
+A plan is <name>.ast.json (an aeiou 0.9 abstract) plus <name>.plan.json (what kvbench needs to
+score it: every turn's hydration group, the planned op order, object counts and bytes).
+
+Lanes (open loop)
+  read lane                at each turn: lookups (stat/HEAD), then GETs of the planned hits, all
+                           inside one measured group "h<rid>" so aeiou reports that turn's
+                           hydration time D. All sessions share this lane, in scheduled order.
+  write lane               PUTs at their scheduled times, on their own lane so a slow write
+                           never delays a read. All sessions share this lane.
+  delete lane              capacity evictions (unlink) at del_t_ms
+
+  One lane per role, not per session: with a lane per session, concurrent lanes touch the same
+  objects, aeiou makes an op wait for another lane's op on its path (timeline edge waits), and on
+  S3 those waits pushed host lateness p99 past aeiou's 10 ms validity limit. Role lanes keep the
+  edge waits at zero. The cost is that reads of different sessions do not overlap each other.
+
+Objects
+  one object = one chunk of one TP rank; a block = objects_per_block_per_rank x tp objects
+  local tier  key v<vnode>_b<block>_s<shard> (private per virtual node, colocated vnodes never collide)
+  shared tier key b<block>_s<shard>
+  native writes: open(final) write close = one PUT on S3.  staged: .tmp + rename (LMCache style),
+  which needs --object-direct-put on S3 to stay one PUT.
+
+Answers
+  The timeline runs with order "run". Without it, a GET whose open finds no object still runs its
+  read on the failed handle and aeiou stops with EBADF, so order "run" is required for schedules
+  with misses. A seed object is written and checked before the lanes start (works around an aeiou
+  0.9 bug: an ENOENT answer before the order log exists fails the run).
+
+Misses
+  A planned GET whose open finds no object is never read, so M4 = planned GETs (plan ops.get)
+  minus reads aeiou completed (report by_kind.read). Per-turn hydration is the measured group h<rid>.
+
+  plan.py compile --schedule DIR --out plan/NAME [--node N] [--protocol posix|s3] ...
+  plan.py cleanup --schedule DIR --out plan/NAME-clean      (unlink every object the schedule names)
+  plan.py prepopulate --schedule DIR --out plan/NAME-pre    (write every object a read will fetch)
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import prefill  # noqa: E402
+
+PLAN_VERSION = 1
+AST_VERSION = "0.36"
+SEED_KEY = "kvbenchseed"
+BOOT_NS = 50_000_000          # gap so the order log exists before the lanes start
+TIERS = ("local", "shared")
+
+
+# ---------------------------------------------------------------- schedule input
+def load_schedule(schedule_dir, node=None):
+    d = Path(schedule_dir)
+    files = [d / f"node{node}.jsonl"] if node is not None else sorted(Path(p) for p in glob.glob(str(d / "node*.jsonl")))
+    meta, recs = None, []
+    for fp in files:
+        with open(fp) as f:
+            m = json.loads(f.readline())["meta"]
+            meta = meta or m
+            recs += [json.loads(l) for l in f if l.strip()]
+    if meta is None:
+        raise SystemExit(f"no schedule in {d}")
+    summary = json.loads((d / "summary.json").read_text()) if (d / "summary.json").is_file() else {}
+    recs.sort(key=lambda r: (r["t_ms"], r["rid"]))
+    return meta, recs, summary
+
+
+def tiers_of(meta):
+    t = meta.get("tiers", "shared")
+    return ["local", "shared"] if t == "both" else [t]
+
+
+def shards_per_block(meta):
+    return int(meta["objects_per_block_per_rank"]) * int(meta["tp"])
+
+
+def obj_key(tier, rec, block, shard):
+    if tier == "local":
+        return f"v{rec['vnode']}_b{block}_s{shard}" if "vnode" in rec else f"n{rec.get('node', 0)}_b{block}_s{shard}"
+    return f"b{block}_s{shard}"
+
+
+# ---------------------------------------------------------------- AST helpers
+def _ref(n):
+    return {"ref": n}
+
+
+class Names:
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self, p="f"):
+        self.n += 1
+        return f"{p}{self.n}"
+
+
+def _bind(names, ns, run_id, key, ext="data"):
+    var = names()
+    return var, {"let": {"name": var, "value": {"object": {"namespace": ns, "fields": {
+        "run_id": run_id, "key": key, "ext": ext}}}}}
+
+
+def _write(var, nbytes):
+    return [{"open": {"file": _ref(var), "flags": ["WRONLY", "CREAT", "TRUNC"]}},
+            {"write": {"file": _ref(var), "len": nbytes}},
+            {"close": {"file": _ref(var)}}]
+
+
+def _read(var, nbytes, missing_ok):
+    exp = {"expect": ["ENOENT"]} if missing_ok else {}
+    return [{"open": {"file": _ref(var), "flags": ["RDONLY"], **exp}},
+            {"read": {"file": _ref(var), "len": nbytes}},
+            {"close": {"file": _ref(var)}}]
+
+
+# ---------------------------------------------------------------- turn model
+def turn_info(rec, tiers, curve, meta):
+    deep = sum(len(rec.get(f"get_{t}", [])) for t in tiers) * meta["block_tokens"]
+    isl = rec["isl"]
+    recompute_tokens = rec.get("recompute", 0)
+    cached = isl - recompute_tokens            # prefix found in HBM, DRAM or a storage tier
+    if curve is not None and deep > 0:
+        rec_s = curve.recompute_s(max(cached - deep, 0), cached)
+    elif deep > 0:
+        rec_s = deep / float(meta.get("prefill_tps") or 20000.0)
+    else:
+        rec_s = None
+    return {"rid": rec["rid"], "sid": rec["sid"], "t_ms": rec["t_ms"], "warm": bool(rec.get("warm", True)),
+            "isl": isl, "deep_tokens": deep, "recompute_tokens": recompute_tokens,
+            "hit_local": rec.get("hit_local", 0), "hit_shared": rec.get("hit_shared", 0),
+            "recompute_s": rec_s}
+
+
+def _resolve_curve(meta, path=None):
+    try:
+        return prefill.resolve(meta["model"], meta["gpu"], meta["tp"], None, path)
+    except (SystemExit, KeyError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- compile
+def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="posix", run_id="kvbench",
+                     speedup=1.0, object_bytes=None, read_only=False, lookups=True, write_style="native",
+                     shards=None, mode="replay", prefill_path=None, duration_s=None, max_events=None):
+    """Compile a schedule into <out>.ast.json + <out>.plan.json. mode: replay | cleanup | prepopulate."""
+    out = Path(out)
+    meta, recs, summary = load_schedule(schedule_dir, node)
+    active = tiers_of(meta) if tier == "auto" else (["local", "shared"] if tier == "both" else [tier])
+    active = [t for t in active if t in tiers_of(meta)]
+    if not active:
+        raise SystemExit(f"schedule has tiers {tiers_of(meta)}; --tier {tier} is not one of them")
+    obj_bytes = int(object_bytes or meta["object_bytes"])
+    nsh = int(shards or shards_per_block(meta))
+    speed = max(float(speedup), 1e-9)
+    curve = _resolve_curve(meta, prefill_path)
+    names = Names()
+    ns_of = {t: f"kv_{t}" for t in active}
+
+    namespaces = {}
+    for t in active:
+        # tier directory keeps the two POSIX namespaces on distinct roots (local NVMe vs shared NFS)
+        ns = {"pattern": t + "/{run_id}_{key}.{ext}", "fields": {"run_id": "str", "key": "str", "ext": "str"},
+              "size": "as_written", "seed": 11 if t == "local" else 13}
+        if t == "shared" and protocol == "s3":
+            ns["protocol"] = "s3"
+        namespaces[ns_of[t]] = ns
+
+    lanes: dict[tuple, list] = {}          # lane key -> [(time_ms, seq, [statements], tag)]
+    seq = 0
+    turns = {}
+    ops = {"put": 0, "get": 0, "lookup": 0, "delete": 0}
+
+    def add(lane, t_ms, stmts, tag):
+        nonlocal seq
+        seq += 1
+        lanes.setdefault(lane, []).append((float(t_ms), seq, stmts, tag))
+
+    limit_ms = duration_s * 1000 * speed if duration_s else None
+    full = max_events is None or max_events <= 0
+
+    def room(n):
+        return full or sum(ops.values()) + n <= max_events
+
+    if mode == "replay":
+        for r in recs:
+            if limit_ms is not None and r["t_ms"] > limit_ms:
+                continue
+            if not full and not room(1):
+                break
+            sid = r["sid"]
+            reads = []
+            read_tags = []
+            for t in active:
+                gets = set(r.get(f"get_{t}", []))
+                if lookups:
+                    for b in r.get(f"lookup_{t}", []):
+                        for s in range(nsh):
+                            var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s))
+                            reads += [bnd, {"stat": {"file": _ref(var), "expect": ["ENOENT"]}}]
+                            read_tags.append({"rid": r["rid"], "tier": t, "op": "lookup", "planned": b in gets})
+                            ops["lookup"] += 1
+                for b in r.get(f"get_{t}", []):
+                    for s in range(nsh):
+                        var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s))
+                        reads += [bnd, *_read(var, obj_bytes, True)]
+                        read_tags += [{"rid": r["rid"], "tier": t, "op": "get", "planned": True}] * 3
+                        ops["get"] += 1
+            if reads:
+                info = turn_info(r, active, curve, meta)
+                info["tiers"] = sorted({t for t in active if r.get(f"get_{t}") or r.get(f"lookup_{t}")})
+                turns[r["rid"]] = info
+                g = f"h{r['rid']}"
+                add(("r",), r["t_ms"], [{"group": {"name": g, "measure": g, "body": reads}}],
+                    [{"rid": r["rid"], "tier": None, "op": "group"}] + read_tags)
+            if read_only:
+                continue
+            for t in active:
+                for when, blocks in r.get(f"put_{t}", []):
+                    if limit_ms is not None and float(when) > limit_ms:
+                        continue
+                    st, tags = [], []
+                    for b in blocks:
+                        for s in range(nsh):
+                            k = obj_key(t, r, b, s)
+                            if write_style == "staged":
+                                vt, bt = _bind(names, ns_of[t], run_id, k, "tmp")
+                                vf, bf = _bind(names, ns_of[t], run_id, k, "data")
+                                st += [bt, bf, *_write(vt, obj_bytes), {"rename": {"from": _ref(vt), "to": _ref(vf)}}]
+                                tags += [None] * 4
+                            else:
+                                vf, bf = _bind(names, ns_of[t], run_id, k, "data")
+                                st += [bf, *_write(vf, obj_bytes)]
+                                tags += [None] * 3
+                            ops["put"] += 1
+                    if st:
+                        add(("w",), float(when), [{"group": {"name": names("store"), "measure": f"store_{t}",
+                                                                "body": st}}], tags)
+                if r.get(f"del_{t}"):
+                    st, tags = [], []
+                    for b in r[f"del_{t}"]:
+                        for s in range(nsh):
+                            var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s))
+                            st += [bnd, {"unlink": {"file": _ref(var), "expect": ["ENOENT"]}}]
+                            tags += [None]
+                            ops["delete"] += 1
+                    add(("d",), float(r.get("del_t_ms", r["t_ms"])), st, tags)
+    else:
+        # cleanup / prepopulate: untimed, one lane, objects named by the schedule
+        keys = {t: {} for t in active}
+        for r in recs:
+            for t in active:
+                blocks = list(r.get(f"get_{t}", []))
+                if mode == "cleanup":
+                    blocks += [b for _, bs in r.get(f"put_{t}", []) for b in bs]
+                for b in blocks:
+                    for s in range(nsh):
+                        keys[t][obj_key(t, r, b, s)] = True
+        st = []
+        for t in active:
+            for k in keys[t]:
+                var, bnd = _bind(names, ns_of[t], run_id, k, "data")
+                if mode == "cleanup":
+                    st += [bnd, {"unlink": {"file": _ref(var), "expect": ["ENOENT"]}}]
+                    ops["delete"] += 1
+                else:
+                    st += [bnd, *_write(var, obj_bytes)]
+                    ops["put"] += 1
+        if st:
+            add(("u",), 0.0, st, [None] * sum(1 for x in st if "let" not in x))
+
+    # ---- lanes -> timeline body with per-lane compute gaps, speedup applied
+    lane_bodies = []
+    lane_ops = []            # per lane, in lane order: list of tags for its ops (lets excluded)
+    for lk in sorted(lanes, key=lambda k: ({"r": 0, "w": 1, "d": 2, "u": 3}[k[0]], str(k))):
+        body, tags_out, prev = [], [], 0.0
+        for t_ms, _, stmts, tags in sorted(lanes[lk], key=lambda e: (e[0], e[1])):
+            t_ns = int(round(max(t_ms, 0.0) * 1_000_000 / speed))
+            if t_ns > prev:
+                body.append({"compute": {"ns": t_ns - prev}})
+            prev = max(prev, t_ns)
+            body += stmts
+            tags_out += [t for t in tags if not (t and t.get("op") == "group")]
+        lane_bodies.append(body)
+        lane_ops.append(tags_out)
+
+    seed_ns = ns_of[active[0]]
+    sv, sb = _bind(names, seed_ns, run_id, SEED_KEY)
+    boot = [sb, *_write(sv, 4096)]
+    sv2, sb2 = _bind(names, seed_ns, run_id, SEED_KEY)
+    boot += [sb2, {"stat": {"file": _ref(sv2)}}, {"compute": {"ns": BOOT_NS}}]
+    if len(lane_bodies) == 1:
+        tl_body = boot + lane_bodies[0]
+    elif lane_bodies:
+        branches = []
+        for i, b in enumerate(lane_bodies):
+            branches.append({"cond": {"if": {"eq": [{"index": "ln"}, i]}, "then": b}})
+        tl_body = boot + [{"parallel": {"index": "ln", "width": len(lane_bodies), "body": branches}}]
+    else:
+        tl_body = boot
+
+    ast = {"ast": AST_VERSION, "name": f"kvbench_{run_id}", "namespaces": namespaces,
+           "actors": {"client": {"count": 1, "body": [{"timeline": {"name": "kv", "order": "run", "body": tl_body}}]}}}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ast_path = out.with_suffix(".ast.json") if out.suffix != ".json" else out
+    ast_path.write_text(json.dumps(ast, separators=(",", ":")) + "\n")
+
+    plan = {
+        "plan_version": PLAN_VERSION, "mode": mode, "ast": ast_path.name, "schedule_dir": str(schedule_dir),
+        "node": node, "run_id": run_id, "tiers": active, "protocol": protocol, "write_style": write_style,
+        "read_only": read_only, "lookups": lookups, "speedup": speed, "object_bytes": obj_bytes,
+        "shards_per_block": nsh, "ops": ops, "lanes": len(lane_bodies),
+        "namespaces": {ns_of[t]: t for t in active},
+        "turns": [turns[k] for k in sorted(turns)],
+        "prefill": curve.info() if curve else {"source": f"linear {meta.get('prefill_tps')} tok/s from the schedule"},
+        "meta": {k: meta.get(k) for k in ("model", "gpu", "tp", "tiers", "preset", "mode", "arrival_rate", "nodes",
+                                          "hosts", "hbm_kv_gib", "dram_kv_gib", "object_bytes", "trace",
+                                          "scored_window_s", "topology")},
+        "storage_io_fingerprint": (summary.get("storage_io_fingerprint") or {}).get("sha256"),
+    }
+    plan_path = ast_path.with_name(ast_path.name.replace(".ast.json", ".plan.json"))
+    plan_path.write_text(json.dumps(plan, separators=(",", ":")) + "\n")
+    return plan
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("compile", "cleanup", "prepopulate"):
+        c = sub.add_parser(name)
+        c.add_argument("--schedule", required=True)
+        c.add_argument("--out", required=True, help="plan prefix: writes PREFIX.ast.json and PREFIX.plan.json")
+        c.add_argument("--node", type=int, default=None, help="only nodeN.jsonl (one physical client host)")
+        c.add_argument("--tier", default="auto", choices=["auto", "local", "shared", "both"])
+        c.add_argument("--protocol", default="posix", choices=["posix", "s3"], help="protocol of the shared tier")
+        c.add_argument("--run-id", default="kvbench")
+        c.add_argument("--speedup", type=float, default=1.0)
+        c.add_argument("--object-bytes", type=int, default=None)
+        c.add_argument("--shards-per-block", type=int, default=None)
+        c.add_argument("--read-only", action="store_true")
+        c.add_argument("--no-lookups", action="store_true")
+        c.add_argument("--write-style", default="native", choices=["native", "staged"])
+        c.add_argument("--prefill", default=None, help="prefill curve JSON for M1 recompute times")
+        c.add_argument("--max-events", type=int, default=None, help="smoke tests: keep only the first N object ops")
+        c.add_argument("--duration", type=float, default=None, help="stop after this many seconds of run time")
+    a = ap.parse_args(argv)
+    p = compile_schedule(a.schedule, a.out, node=a.node, tier=a.tier, protocol=a.protocol, run_id=a.run_id,
+                         speedup=a.speedup, object_bytes=a.object_bytes, read_only=a.read_only,
+                         lookups=not a.no_lookups, write_style=a.write_style, shards=a.shards_per_block,
+                         mode="replay" if a.cmd == "compile" else a.cmd, prefill_path=a.prefill, max_events=a.max_events,
+                         duration_s=a.duration)
+    print(json.dumps({k: p[k] for k in ("mode", "ast", "tiers", "ops", "lanes", "shards_per_block",
+                                       "storage_io_fingerprint")}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

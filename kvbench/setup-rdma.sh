@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
 # S3-over-RDMA (NVIDIA cuObject) client stack for one UVM. Run after setup.sh.
-#   sudo ./setup-rdma.sh /opt/kvbench build     # on uvm1: also builds the RDMA-enabled MSC wheel
-#   sudo ./setup-rdma.sh /opt/kvbench           # on the others: installs the wheel from $DIR/wheels
+#   sudo ./setup-rdma.sh /opt/kvbench
 #
 # Needs: an RDMA NIC in the UVM (ConnectX VF via SR-IOV or passthrough), RoCEv2 path to the
 # S3 service's RDMA interfaces, and internet access to NVIDIA's CUDA repo and GitHub.
 # Target OS: Ubuntu 24.04 LTS (an NVIDIA-tested platform for the cuObject client).
 set -euo pipefail
 DIR=${1:-/opt/kvbench}
-MODE=${2:-install}
 CUDA_REPO=${CUDA_REPO:-ubuntu2404}
 CUDA_PKG=${CUDA_PKG:-cuda-toolkit-13-1}      # cuObject client needs CUDA Toolkit >= 13.1.1
-MSC_REF=${MSC_REF:-main}
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
 echo "== 1. RDMA device"
@@ -59,28 +56,12 @@ else
   echo "WARN: no IPv4 address found on an RDMA netdev; set rdma_dev_addr_list in $DIR/cuobj.json by hand"
 fi
 
-echo "== 5. multi-storage-client wheel with the cuObject shim"
-if [ "$MODE" = "build" ]; then
-  if ! command -v cargo >/dev/null; then
-    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-  fi
-  # shellcheck disable=SC1091
-  source "$HOME/.cargo/env"
-  rm -rf /tmp/msc && git clone --depth 1 --branch "$MSC_REF" https://github.com/NVIDIA/multi-storage-client /tmp/msc
-  "$DIR/venv/bin/pip" install "maturin>=1.16,<2"
-  (cd /tmp/msc/multi-storage-client && CUDA_HOME=$CUDA_HOME "$DIR/venv/bin/maturin" build --release \
-      --features rdma -i "$DIR/venv/bin/python" -o "$DIR/wheels")
+echo "== 5. aeiou with the cuObject feature (optional; --s3 rdma)"
+if [ -x "$DIR/../bin/aeiou" ] || [ -x "$DIR/bin/aeiou" ]; then
+  "$DIR/../bin/aeiou" --version 2>/dev/null || "$DIR/bin/aeiou" --version || true
 fi
-WHL=$(ls -t "$DIR"/wheels/multi_storage_client-*.whl 2>/dev/null | head -1 || true)
-[ -z "$WHL" ] && { echo "ERROR: no wheel in $DIR/wheels; run with 'build' on uvm1 first (deploy.sh --rdma does this)"; exit 1; }
-"$DIR/venv/bin/pip" install --force-reinstall --no-deps "$WHL"
+echo "Build an RDMA-capable aeiou with: scripts/build_aeiou.sh --cuobj (see docs/LAB_VALIDATION_RUNBOOK.md)"
 
-echo "== 6. check"
-CUFILE_ENV_PATH_JSON=$DIR/cuobj.json "$DIR/venv/bin/python" - <<'EOF'
-from multistorageclient.providers import _cuobj as c
-print("cuObject shim compiled in:", c._HAS_CUOBJ)
-print("cuObject client connected to RDMA fabric:", c.is_available())
-EOF
 # Registering buffers pins memory: no memlock limit for benchmark users.
 cat >/etc/security/limits.d/91-kvbench-rdma.conf <<'EOF'
 * soft memlock unlimited

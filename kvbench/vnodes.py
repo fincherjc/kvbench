@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
 GiB = 1024 ** 3
 
@@ -58,13 +59,41 @@ def parse_placement(spec: str | None, vnodes: int, hosts: int) -> list[int]:
     return m
 
 
+def nearest_pow2(x: float) -> float:
+    """Nearest power of two; an exact midpoint (e.g. 3072 between 2048 and 4096) rounds up.
+
+    Python's round() is banker's rounding, so the midpoint is decided explicitly:
+    x rounds up to 2^(e+1) when x >= 1.5 * 2^e, where 2^e <= x < 2^(e+1).
+    """
+    if x <= 0:
+        raise TopologyError(f"cannot round {x} to a power of two")
+    e = math.floor(math.log2(x))
+    lo = 2.0 ** e
+    if lo > x:            # log2 rounding guard
+        lo /= 2
+    elif lo * 2 <= x:
+        lo *= 2
+    return lo * 2 if x >= 1.5 * lo else lo
+
+
+def dram_from_hbm(hbm_total_gib: float, mult: float = 2.0, round_pow2: bool = True) -> dict:
+    """Default simulated DRAM per virtual node: mult x the node's total GPU HBM, rounded to the
+    nearest power of two GiB. 8x H100 80 GiB: 640 -> 1280 -> 1024. 8x B200 192 GiB: 1536 -> 3072 -> 4096."""
+    raw = mult * hbm_total_gib
+    return {"dram_hbm_mult": mult, "dram_round_pow2": round_pow2, "hbm_total_gib_per_vnode": hbm_total_gib,
+            "dram_raw_gib": raw, "dram_kv_gib_per_vnode": nearest_pow2(raw) if round_pow2 else raw}
+
+
 def topology(client_ram, vnodes: int, alpha: float, hbm_per_vnode_gib: float, placement=None) -> dict:
     if vnodes is None or vnodes < 1:
         raise TopologyError("--client-ram-gib needs --vnodes V >= 1 (the fixed virtual inference node count)")
     if not 0 < alpha <= 1:
         raise TopologyError(f"--dram-alpha must be in (0, 1], got {alpha}")
-    ram = parse_client_ram(client_ram) if isinstance(client_ram, str) else list(client_ram)
-    p = len(ram)
+    if client_ram is None:
+        ram = []
+    else:
+        ram = parse_client_ram(client_ram) if isinstance(client_ram, str) else list(client_ram)
+    p = len(ram) or 1   # no client RAM given: one nominal host, placement only
     place = parse_placement(placement, vnodes, p)
     total = alpha * sum(ram)
     per = [place.count(h) for h in range(p)]

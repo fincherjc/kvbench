@@ -21,7 +21,7 @@ cd /workspace/kvbench-v3
 - Verify RDMA / `cuObject` environment on each client UVM:
 
 ```bash
-python3 kvbench/rdma_check.py
+ibv_devinfo | grep -E "hca_id|state|link_layer"     # an RDMA device must be visible
 export CUFILE_ENV_PATH_JSON=/workspace/kvbench-v3/kvbench/cufile.json
 ldconfig -p | grep libcuobjclient || echo "Set LD_LIBRARY_PATH to libcuobjclient.so.1 dir"
 ```
@@ -36,17 +36,17 @@ Before running timed KV-cache schedules, verify that each client UVM can drive f
 
 ```bash
 # POSIX / NFS-RDMA ceiling
-python3 kvbench/aeiou_exec.py ceiling \
+python3 kvbench/runner.py ceiling \
   --out /tmp/kvbench_ceil_nfs \
   --results-prefix /var/tmp/kvbench_res/ceil_nfs \
   --endpoint /mnt/nfs_rdma/kvbench_ceil \
-  --protocol posix --posix io_uring \
+  --protocol posix \
   --object-bytes 16777216 --count 64 --width 8
 
 # S3 (async TCP) ceiling
 AWS_ENDPOINT_URL=http://<objects-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
-python3 kvbench/aeiou_exec.py ceiling \
+python3 kvbench/runner.py ceiling \
   --out /tmp/kvbench_ceil_s3 \
   --results-prefix /var/tmp/kvbench_res/ceil_s3 \
   --endpoint s3://<bucket>/kvbench_ceil \
@@ -57,7 +57,7 @@ python3 kvbench/aeiou_exec.py ceiling \
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
 CUFILE_ENV_PATH_JSON=/workspace/kvbench-v3/kvbench/cufile.json \
-python3 kvbench/aeiou_exec.py ceiling \
+python3 kvbench/runner.py ceiling \
   --out /tmp/kvbench_ceil_s3rdma \
   --results-prefix /var/tmp/kvbench_res/ceil_s3rdma \
   --endpoint s3://<bucket>/kvbench_ceil_rdma \
@@ -71,25 +71,25 @@ Inspect `ceiling.json` and `headroom_node0.json`: confirm `headroom_passed: true
 
 ## 3. Building Client-Shape-Invariant Schedules
 
-Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes so that simulated HBM (from GPU profile) and DRAM (`α × aggregate usable client RAM`) stay invariant across client shapes:
+Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to 2x the node's total GPU HBM, rounded to the nearest power of two GiB (8x H100 80 GiB: 640 -> 1280 -> 1024; 8x B200 192 GiB: 1536 -> 3072 -> 4096). `--client-ram-gib` without `--dram-alpha` only checks physical headroom, so the client shape never changes the simulated cache:
 
 ```bash
-# Example A: 2 large clients (2 x 384 GiB = 768 GiB aggregate), V=6 virtual nodes, alpha=0.5
+# Example A: 2 large clients, V=6 virtual nodes, default DRAM (2x HBM, nearest power of two)
 python3 kvbench/schedule.py build \
   --trace /data/traces/agentic_lab_2000s.jsonl \
   --trace-format auto \
   --out /tmp/sched_2x384 \
   --model mixtral-8x22b --gpu H100 --preset write-through --tiers shared \
-  --client-ram-gib 384,384 --dram-alpha 0.5 --vnodes 6 \
+  --client-ram-gib 384,384 --vnodes 6 \
   --shared-cap-gib 2048 --seed 42
 
-# Example B: 6 smaller clients (6 x 128 GiB = 768 GiB aggregate), V=6 virtual nodes, alpha=0.5
+# Example B: 6 smaller clients, same V=6 virtual nodes
 python3 kvbench/schedule.py build \
   --trace /data/traces/agentic_lab_2000s.jsonl \
   --trace-format auto \
   --out /tmp/sched_6x128 \
   --model mixtral-8x22b --gpu H100 --preset write-through --tiers shared \
-  --client-ram-gib 6x128 --dram-alpha 0.5 --vnodes 6 \
+  --client-ram-gib 6x128 --vnodes 6 \
   --shared-cap-gib 2048 --seed 42
 ```
 
@@ -108,17 +108,17 @@ Both SHA-256 hashes and total op counts must match identically.
 ### 4.1 POSIX / Local NVMe or Shared NFS / NFS-RDMA
 
 ```bash
-python3 kvbench/aeiou_exec.py compile \
+python3 kvbench/plan.py compile \
   --schedule /tmp/sched_6x128 \
-  --out /tmp/run_nfs.ast.json \
+  --out /tmp/run_nfs \
   --protocol posix --run-id lab_nfs
 
-python3 kvbench/aeiou_exec.py run \
-  --ast /tmp/run_nfs.ast.json \
+python3 kvbench/runner.py run \
+  --plan /tmp/run_nfs \
   --out /tmp/out_nfs \
   --results-prefix /var/tmp/kvbench_res/lab_nfs \
   --endpoint kv_shared=/mnt/nfs_rdma/lab_nfs \
-  --posix io_uring --drop-caches
+  --drop-caches
 ```
 
 *(Use `--drop-caches` under `sudo -n` on lab UVMs so each run starts cold; omit it for warm-cache tests.)*
@@ -126,22 +126,22 @@ python3 kvbench/aeiou_exec.py run \
 ### 4.2 S3 over TCP (`--s3 async --object-direct-put`)
 
 ```bash
-python3 kvbench/aeiou_exec.py compile \
+python3 kvbench/plan.py compile \
   --schedule /tmp/sched_6x128 \
-  --out /tmp/run_s3.ast.json \
+  --out /tmp/run_s3 \
   --protocol s3 --write-style staged --run-id lab_s3
 
 AWS_ENDPOINT_URL=http://<objects-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
-python3 kvbench/aeiou_exec.py run \
-  --ast /tmp/run_s3.ast.json \
+python3 kvbench/runner.py run \
+  --plan /tmp/run_s3 \
   --out /tmp/out_s3 \
   --results-prefix /var/tmp/kvbench_res/lab_s3 \
   --endpoint kv_shared=s3://<bucket>/lab_s3 \
   --s3 async --object-direct-put
 ```
 
-Confirm in `/tmp/out_s3/aeiou_telemetry.json`:
+Confirm in `/tmp/out_s3/telemetry.json`:
 - `object_direct_put: true`
 - `object_copy_objects: 0`
 - `object_retries: 0` (or inspect `object_retries_by_cause` for `503`/`429` throttling)
@@ -152,8 +152,8 @@ Confirm in `/tmp/out_s3/aeiou_telemetry.json`:
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
 CUFILE_ENV_PATH_JSON=/workspace/kvbench-v3/kvbench/cufile.json \
-python3 kvbench/aeiou_exec.py run \
-  --ast /tmp/run_s3.ast.json \
+python3 kvbench/runner.py run \
+  --plan /tmp/run_s3 \
   --out /tmp/out_s3rdma \
   --results-prefix /var/tmp/kvbench_res/lab_s3rdma \
   --endpoint kv_shared=s3://<bucket>/lab_s3rdma \
@@ -174,7 +174,7 @@ import json, sys
 sys.path.insert(0, "kvbench")
 import score
 
-tel = json.load(open("/tmp/out_s3/aeiou_telemetry.json"))
+tel = json.load(open("/tmp/out_s3/telemetry.json"))
 summary = json.load(open("/tmp/sched_6x128/summary.json"))
 res = score.score_aeiou_run(tel, schedule_summary=summary)
 print(json.dumps(res, indent=2))
@@ -190,7 +190,7 @@ PY
 
 ## 6. Lab Sign-Off Checklist (Pre-`mlcommons/storage` Integration)
 
-- [ ] `test_phase1.py` (24/24) and `test_phase3_e2e.py` (5/5) pass on a lab UVM.
+- [ ] `python3 -m unittest discover -s kvbench/tests -p 'test_*.py'` passes on a lab UVM (or `kvbench/tests/test_e2e.sh`).
 - [ ] Pre-run ceiling check passes with `headroom_passed: true` on all 6 UVMs.
 - [ ] `2 × 384 GiB` vs `6 × 128 GiB` produce identical `storage_io_fingerprint` and matching aggregate `bytes_read`, `bytes_written`, and `by_kind` op counts through `aeiou`.
 - [ ] S3 TCP run confirms `object_direct_put: true` and `object_copy_objects: 0`.

@@ -23,7 +23,7 @@ which tier and gate runs out first.
 |---|---|---|---|
 | HBM, DRAM | GPU and host memory (simulated) | – | no |
 | local | NVMe in each GPU server | `local-nvme` | no: a session that moves to another server misses |
-| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-boto`, `s3-rdma`, `nfs-rdma`, `nfs-tcp` | yes |
+| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp` | yes |
 
 Schedules are built for one topology: `--tiers local`, `--tiers shared` or `--tiers both`
 (local first, then shared). The **value of the shared tier** is the difference between a `local`
@@ -143,7 +143,7 @@ and misses (M4), not as hidden backlog.
   event loop > 85%) or no storage backlog explains it.
 * **Late because of a storage backlog → FAIL, not INVALID.** If reads piled up in a tier (M2
   failed) while the clients were idle, the lateness is the storage's fault and the run is scored.
-* **Client CPU:** CPU-seconds per GB moved compares client stacks (`s3-boto` vs `s3-rdma` share boto3).
+* **Client CPU:** CPU-seconds per GB moved compares transports (`s3-tcp` vs `s3-rdma`, both driven by aeiou).
 * **Capacity:** shared working set vs `--storage-cache-gib`. A working set that fits the storage
   cache measures the cache, not flash.
 * **Hard errors:** any non-404 error fails the run.

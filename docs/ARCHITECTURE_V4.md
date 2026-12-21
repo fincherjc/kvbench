@@ -1,21 +1,22 @@
-# kvbench v4 architecture (Phase 1)
+# kvbench architecture
 
-Status: design for the four pillars Jordan set, with the decisions he locked in:
+Status: implemented. aeiou is the only workload driver. The legacy Python I/O path (replay.py,
+backends.py, curve.py, rdma_check.py, aeiou_exec.py, the boto3 target) has been removed.
+The design follows the four pillars Jordan set, with the decisions he locked in:
 1. The workload is fixed; benchmark clients are executors only. V virtual inference nodes are decoupled from P physical client hosts.
-2. Simulated DRAM = a configurable fraction alpha of aggregate usable client RAM. HBM per virtual node comes from the GPU profile.
+2. Simulated DRAM per virtual node = 2x the node's total GPU HBM, rounded to the nearest power of two GiB (see section 3). alpha x client RAM remains an explicit override.
 3. kvbench compiles execution plans that aeiou runs. Classifying write drops as FAIL lives in kvbench's scorer, so the upstream aeiou PR stays focused on S3 and S3/RDMA.
 4. kvbench stays standalone for now, with no dependency on mlpstorage. The mlcommons/storage drop-in adapter comes later and plugs in through the interfaces below.
 
-Phase 1 implements the trace adapters (kvbench/traces.py) and virtual-node tiering (kvbench/vnodes.py, optional schedule.py flags). Everything else here is the specification for later phases.
 
 ## 1. Standalone architecture and the future MLPerf boundary
 
     trace (any supported format)
       -> traces.py        canonical prompt-trace v1 JSONL (+ kvbench extension)
       -> schedule.py      tier simulation at virtual-node granularity -> node<p>.jsonl per physical host
-      -> plan compiler    (later) schedule -> aeiou abstract / op plan, one plan per physical host
-      -> executor         aeiou runner (POSIX io_uring/O_DIRECT, S3, S3/RDMA), or kvbench replay.py meanwhile
-      -> telemetry        histograms + compact binary per-op log + per-second client headroom series
+      -> plan.py          schedule -> aeiou timeline AST (PREFIX.ast.json) + plan (PREFIX.plan.json), one per physical host
+      -> runner.py        bin/aeiou run (POSIX, S3 async|blocking, S3/RDMA), ceiling probe, headroom, fs_separation
+      -> telemetry        telemetry.json: aeiou report fields, per-turn hydration from measured groups h<rid>, headroom
       -> score.py         M1-M5 gates, client-headroom validity, verdict PASS / FAIL / INVALID / UNSCORED
       -> report           kvbench report (standalone)
 
@@ -45,25 +46,32 @@ Request: {"session", "node", "parent", "start_s", "service_s", "in_tokens", "out
 
 schedule.py build gains --trace-format auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace (default auto). AIPerf/Mooncake input still goes through the original reader, so existing invocations produce byte-identical schedules (tested against baseline commit 23f46b1). traces.py convert writes the canonical file and records the input SHA-256.
 
-## 3. Client-memory-scaled, shape-invariant virtual-node tiering
+## 3. HBM-scaled, shape-invariant virtual-node tiering
 
 Definitions:
-- P physical client hosts, with usable RAM R_1..R_P in GiB (--client-ram-gib "512,512" or "8x128"). Usable means MemTotal minus a fixed reserve for the OS and the benchmark.
-- V virtual inference nodes (--vnodes), fixed by the workload definition.
-- alpha (--dram-alpha, default 0.5).
+- V virtual inference nodes (--vnodes), fixed by the workload definition. Virtual-node mode is on when --vnodes or --client-ram-gib is given.
+- P physical client hosts. --client-ram-gib ("512,512" or "8x128") describes them; without it the fleet is one nominal host.
+- Total GPU HBM per virtual node = hbm_per_gpu_gib (GPU profile) x GPUs per node (tp). H100 80 GiB, B200 192 GiB.
 
-Math:
-- M = sum_p R_p, the aggregate usable client RAM.
-- Total simulated DRAM KV D_total = alpha * M.
-- DRAM KV per virtual node D_v = D_total / V.
-- HBM KV per virtual node H_v = node_kv_capacity(gpu, model, tp): (HBM per GPU - weights per GPU - runtime reserve) * tp, i.e. one GPU server. --hbm-kv-gib overrides it.
+Default DRAM:
+- raw = --dram-hbm-mult (default 2.0) x total GPU HBM per virtual node.
+- DRAM per virtual node = nearest power of two GiB of raw (--dram-round-pow2, default on). nearest_pow2 rounds an exact midpoint up: with 2^e <= x < 2^(e+1), x rounds up when x >= 1.5 x 2^e. Python's round() is not used because it rounds halves to even.
+- 8x H100 80 GiB: 640 -> 1280 -> 1024 GiB. 8x B200 192 GiB: 1536 -> 3072 -> 4096 GiB.
+- --no-dram-round-pow2 keeps the raw value.
+
+Overrides:
+- --dram-alpha A with --client-ram-gib: DRAM total = A x aggregate client RAM, split over V (the earlier rule).
+- --client-ram-gib without --dram-alpha does not size DRAM. It is a physical headroom check: schedule.py warns if the simulated DRAM per virtual node exceeds the client RAM per virtual node.
+
+Other tier rules:
+- HBM KV per virtual node H_v = node_kv_capacity(gpu, model, tp), or --hbm-kv-gib.
 - Local tier capacity, when used, is per virtual node (--local-cap-gib).
 - Session -> virtual node: crc32(session) % V (sticky) or a seeded draw over V (random). Never routed by physical host.
 - Virtual node -> physical host: v mod P (default), or an explicit map (--placement "0,0,0,0,1,1,1,1").
 
 Why naive per-client sizing breaks invariance: if each physical client simulated one server with a cache the size of its own RAM, 2 x 512 GiB would give 2 large caches and 8 x 128 GiB would give 8 small ones. Small caches evict more, and routing spreads reuse over more caches, so storage reads and writes would depend on client shape.
 
-Why this design is invariant: routing, tier capacities and the LRU tier simulation all run over the V virtual nodes. P only decides which node<p>.jsonl file a record is written to. So for fixed (trace, V, M, alpha, seed, tiers, policies), every storage lookup, GET, PUT and DELETE (time, virtual node, tier, block, bytes) is identical for any P and any split of M across hosts.
+Why this design is invariant: routing, tier capacities and the LRU tier simulation all run over the V virtual nodes. P only decides which node<p>.jsonl file a record is written to. So for fixed (trace, V, DRAM per virtual node, seed, tiers, policies), every storage lookup, GET, PUT and DELETE (time, virtual node, tier, block, bytes) is identical for any P and any split of M across hosts.
 
 Outputs in virtual-node mode:
 - node<p>.jsonl is physical host p. Each record has "vnode" (virtual node) and "node" (physical host).
@@ -72,7 +80,26 @@ Outputs in virtual-node mode:
 
 Tested: 2 x 512 GiB vs 8 x 128 GiB, and 256,128,512,128, with V=8 and alpha=0.5. The streams and fingerprints match for shared, local, both, write-through, evict-chain, random routing and rate mode.
 
-Known follow-up for replay: replay.py prefixes local-tier keys with the physical node (a.node). When several virtual nodes share a host, local-tier keys must be prefixed by vnode instead, or colocated virtual nodes would share local objects. The schedule records vnode, so this is a replay-side change for the executor phase.
+Local-tier keys: plan.py names local objects v<vnode>_b<block>_s<shard>, so virtual nodes colocated on one host never share local objects. Shared-tier objects are b<block>_s<shard>. Tested in test_05_plan_vnode_local_key_isolation, and shape invariance is tested end to end through bin/aeiou (2 x 512 GiB vs 8 x 128 GiB).
+
+## 3a. Execution plan and scoring from aeiou
+
+plan.py builds one aeiou actor whose timeline has one lane per role:
+- read lane: at each turn, lookups (stat, expecting ENOENT) and GETs, inside one measured group "h<rid>", so aeiou reports that turn's hydration time;
+- write lane: PUTs at their scheduled times (native, or staged .tmp + rename; S3 staged writes use --object-direct-put);
+- delete lane: capacity evictions.
+All sessions share the role lanes. A lane per session made concurrent lanes touch the same objects; on S3 the resulting edge waits pushed host lateness p99 past aeiou's 10 ms validity limit. The cost is that reads of different sessions do not overlap each other.
+The timeline runs with order "run" so a GET that finds no object does not continue with a read on the failed handle. A seed object is written first to work around an aeiou 0.9 bug where an early ENOENT arrives before the order log exists.
+
+runner.py runs the AST, samples headroom, checks that results and data are on different filesystems, and writes telemetry.json.
+
+score.py, from telemetry only:
+- M1: p5 of recompute_ms / hydration_ms over warm turns fetching >= 8192 tokens; recompute comes from the prefill curve stored in the plan. Fewer than 100 such turns: UNSCORED.
+- M5: p95 hydration of warm turns fetching 8k-64k tokens <= 1000 ms.
+- M4: planned GETs minus reads aeiou completed, over planned GETs <= 1%. A GET whose open finds no object is never read. (The order log's errno labels proved unreliable, so they are not used.)
+- M2: timeline lag against elapsed time, keep-up >= 0.95.
+- M3: staging would-be drops <= 1%.
+- INVALID: headroom gate tripped, fs_separation failed, or aeiou invalidated the run for host lateness. FAIL: a storage gate missed while the client was healthy.
 
 ## 4. Keeping clients from becoming an artificial bottleneck
 

@@ -1,7 +1,7 @@
 """Storage target profiles: targets/<name>.env.
 
 A target file is plain KEY=VALUE lines (an optional leading `export`, # comments, $VAR expansion
-from the environment). It must set BACKEND (s3 | s3boto | s3rdma | fs) and the settings that
+from the environment). It must set BACKEND (fs | s3 | s3rdma) and the settings that
 backend needs. Values in the file override the environment; anything not in the file (e.g. AWS
 keys from cluster.env) comes from the environment.
 
@@ -17,7 +17,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.join(HERE, "targets")
 os.environ.setdefault("KVBENCH_DIR", HERE)
-BACKENDS = ("s3", "s3boto", "s3rdma", "fs")
+BACKENDS = ("fs", "s3", "s3rdma")
 SECRET = ("SECRET", "PASSWORD", "TOKEN")
 
 

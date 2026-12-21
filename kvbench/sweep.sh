@@ -6,7 +6,7 @@
 #
 # Env (targets from SHARED_TARGET / LOCAL_TARGET)
 #   PHASE=rw            rw: every step writes and reads fresh keys (realistic read-after-write)
-#                       ro: prepopulate once, every step reads only (--no-puts)
+#                       ro: prepopulate once, every step reads only (--read-only)
 #   MULTIPLES="1 2 4 8" speedups to run, low to high
 #   STORAGE_NODES=1     storage nodes behind the shared tier (for GPUs per storage node)
 #   STORAGE_CACHE_GIB=  storage-side cache size, to label cache-resident vs flash-bound results
@@ -15,7 +15,7 @@
 #   STOP_ON_FAIL=1      stop the ladder after the first FAIL
 #   CLEANUP=1           delete each rw step's objects after scoring, and the prepopulated set at the end
 #   ANALYZE="..."       extra analyze.py args (e.g. --prefill FILE --resume-budget-ms 500)
-#   EXTRA="..."         extra replay.py args for every step
+#   EXTRA="..."         extra runner.py host args for every step
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./lib.sh
@@ -33,22 +33,21 @@ analyze_args=("${ANALYZE_ARR[@]}")
 
 # 1. Prepopulate per tier. ro: the whole read set. rw: only the ceiling probe's set.
 RO_ID=$PREFIX-ro
-LIMIT=()
-if [[ "$PHASE" != "ro" ]]; then
-  LIMIT=(--limit-gib "$(awk -v t="${CEILING_SET_GIB:-2048}" -v n="${#HOSTS[@]}" 'BEGIN{print t/n}')")
-fi
+# 2. Ceiling probe per tier with aeiou (bandwidth the clients can reach flat out).
 ceil=()
 for T in $TIERS; do
-  if [[ "$PHASE" == "ro" || "$CEILING_S" != "0" ]]; then
-    say "prepopulate $T $RO_ID ${LIMIT[*]}"
-    replay_all "$SCHED" "runs/$PREFIX-prepop-$T" --mode prepopulate --tier "$T" --run-id "$RO_ID" "${LIMIT[@]}" | tee -a "$LOG"
+  if [[ "$PHASE" == "ro" ]]; then
+    say "prepopulate $T $RO_ID"
+    run_all "$SCHED" "runs/$PREFIX-prepop-$T" --mode prepopulate --tier "$T" --run-id "$RO_ID" | tee -a "$LOG"
   fi
-  # 2. GET ceiling per tier (what the clients can pull flat out).
   if [[ "$CEILING_S" != "0" ]]; then
-    say "ceiling $T ${CEILING_S}s"
-    replay_all "$SCHED" "runs/$PREFIX-ceiling-$T" --mode ceiling --tier "$T" --run-id "$RO_ID" \
-      --duration "$CEILING_S" "${LIMIT[@]}" | tee -a "$LOG"
-    ceil+=("$T=runs/$PREFIX-ceiling-$T")
+    say "ceiling $T"
+    TGT=${SHARED_TARGET:-}; [[ "$T" == "local" ]] && TGT=${LOCAL_TARGET:-}
+        OUT=runs/$PREFIX-ceiling-$T
+    all_hosts "$OUT" "$PY runner.py ceiling --out logs/ceiling-$PREFIX-$T --results-prefix ${KVBENCH_RESULTS:-/dev/shm/kvbench-results}/ceil-$T --target '$TGT' --count 64 --width 16"
+    i=0
+    for h in "${HOSTS[@]}"; do mkdir -p "$OUT/node$i"; copy_from "$h" "logs/ceiling-$PREFIX-$T" "$OUT/node$i"; i=$((i + 1)); done
+    ceil+=("$T=$OUT")
   fi
 done
 [[ ${#ceil[@]} -gt 0 ]] && analyze_args+=(--ceiling "$(IFS=,; echo "${ceil[*]}")")
@@ -57,15 +56,15 @@ done
 dirs=()
 for S in $MULTIPLES; do
   NAME=$PREFIX-$PHASE-${S}x
-  if [[ "$PHASE" == "ro" ]]; then step=(--no-puts --run-id "$RO_ID"); else step=(--run-id "$NAME"); fi
+  if [[ "$PHASE" == "ro" ]]; then step=(--read-only --run-id "$RO_ID"); else step=(--run-id "$NAME"); fi
   say "run $NAME"
-  replay_all "$SCHED" "runs/$NAME" --speedup "$S" "${step[@]}" "${EXTRA_ARR[@]}" | tee -a "$LOG"
+  run_all "$SCHED" "runs/$NAME" --speedup "$S" "${step[@]}" "${EXTRA_ARR[@]}" | tee -a "$LOG"
   $PY analyze.py run --logs "runs/$NAME" "${analyze_args[@]}" | tail -1 | tee -a "$LOG"
   dirs+=("runs/$NAME")
   verdict=$($PY -c "import json;print(json.load(open('runs/$NAME/result.json'))['verdict'])")
   if [[ "$PHASE" == "rw" && "$CLEANUP" == "1" ]]; then
     for T in $TIERS; do
-      replay_all "$SCHED" "runs/$NAME-cleanup-$T" --mode cleanup --tier "$T" --run-id "$NAME" > /dev/null
+      run_all "$SCHED" "runs/$NAME-cleanup-$T" --mode cleanup --tier "$T" --run-id "$NAME" > /dev/null
     done
   fi
   if [[ "$verdict" == "INVALID" ]]; then say "STOP: $NAME is client-bound; fix the load generators first"; break; fi
@@ -75,7 +74,7 @@ done
 if [[ "$CLEANUP" == "1" ]]; then
   for T in $TIERS; do
     say "cleanup $T $RO_ID"
-    replay_all "$SCHED" "runs/$PREFIX-cleanup-$T" --mode cleanup --tier "$T" --run-id "$RO_ID" "${LIMIT[@]}" > /dev/null
+    run_all "$SCHED" "runs/$PREFIX-cleanup-$T" --mode cleanup --tier "$T" --run-id "$RO_ID" > /dev/null
   done
 fi
 

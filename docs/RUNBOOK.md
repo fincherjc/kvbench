@@ -17,19 +17,18 @@ From empty VMs to a scored answer. What the numbers mean is in [METHOD.md](METHO
 
 ```bash
 cp cluster.env.example cluster.env && vi cluster.env   # HOSTS, endpoints, keys, NFS_EXPORT, SHARED/LOCAL_TARGET
-./deploy.sh            # packages, venv, sysctls on all six
+./deploy.sh            # packages, aeiou (if bin/aeiou is missing), sysctls on all six
 ./deploy.sh --rdma     # cuObject client for s3-rdma
 python3 targets.py     # list targets
 ```
 
-A **target** is a file in `targets/` that says how to reach one tier: backend (`s3`, `s3boto`,
-`s3rdma`, `fs`) and its settings. Shipped targets:
+A **target** is a file in `targets/` that says how to reach one tier: backend (`s3`,
+`s3rdma`, `fs`), executed by aeiou and its settings. Shipped targets:
 
 | Target | Tier | Backend | Notes |
 |---|---|---|---|
-| `s3-tcp` | shared | obstore, HTTP | |
-| `s3-tls` | shared | obstore, HTTPS | `S3_INSECURE=1` for self-signed certs |
-| `s3-boto` | shared | boto3, HTTP | same client stack as `s3-rdma`: the like-for-like TCP control |
+| `s3-tcp` | shared | aeiou S3 async, HTTP | |
+| `s3-tls` | shared | aeiou S3 async, HTTPS | `S3_INSECURE=1` for self-signed certs |
 | `s3-rdma` | shared | cuObject | `cuobj.json` (DC); switch `CUFILE_ENV_PATH_JSON` to `cuobj_ext.json` for RC |
 | `nfs-rdma` | shared | files, O_DIRECT | `vers=4.2,proto=rdma,port=20049,rsize/wsize=1M,lookupcache=positive,actimeo=1` |
 | `nfs-tcp` | shared | files, O_DIRECT | same with `proto=tcp,nconnect=16` |
@@ -42,10 +41,10 @@ Edit a copy to change options (e.g. `targets/nfs-rdma-nolookupcache.env`). Mount
 ./mount.sh local-nvme      # checks the mount, prints device and filesystem
 ```
 
-Checks: `./tests/test_e2e.sh` on the controller (mock S3 + local folders, ~15 min, must end
-`ALL OK`) and, for RDMA, `./venv/bin/python rdma_check.py` on each client (both lines MATCH).
+Checks: `./tests/test_e2e.sh` on the controller (unittest suite, including POSIX and MinIO S3 runs
+through `bin/aeiou`) and, for RDMA, `ibv_devinfo` on each client.
 
-## 3. Storage curves (every target, before any replay)
+## 3. Storage curves (every target, before any run)
 
 ```bash
 MODEL=mixtral-8x22b TP=8 GPU=H100 SET_GIB=512 BG="0 2" STORAGE_CACHE_GIB=<cache> ./curves.sh s3-rdma s3r
@@ -67,7 +66,7 @@ knee GB/s, GET p99 and resume p95 at the knee, and how much background writes mo
 ## 4. Schedules (session mode)
 
 ```bash
-./venv/bin/python schedule.py build --trace TRACE.jsonl --model mixtral-8x22b --gpu H100 --tp 8 \
+python3 schedule.py build --trace TRACE.jsonl --model mixtral-8x22b --gpu H100 --tp 8 \
   --nodes 6 --hosts 16 --dram-kv-gib 1365 \
   --tiers both --local-cap-gib 3000 --shared-cap-gib 20000 --preset write-through \
   --arrival-rate 0.3 --duration-s 3600 --out sched/both-r0.3
@@ -103,10 +102,10 @@ Topology comparison (same BUILD otherwise):
 ```bash
 BUILD="... --tiers local --local-cap-gib 3000"            ./sessions.sh nvme-only
 BUILD="... --tiers both --local-cap-gib 3000 ..."         ./sessions.sh nvme-s3r
-./venv/bin/python analyze.py compare --runs runs/nvme-only-r0.3 runs/nvme-s3r-r0.3   # value of shared
+python3 analyze.py compare --runs runs/nvme-only-r0.3 runs/nvme-s3r-r0.3   # value of shared
 ```
 
-Other tools: `./run.sh SCHED NAME 1 [replay flags]` for one run; `./sweep.sh SCHED PREFIX` for a
+Other tools: `./run.sh SCHED NAME 1 [runner.py host flags]` for one run; `./sweep.sh SCHED PREFIX` for a
 trace-speed ladder of one schedule (`PHASE=ro` for read-only); `analyze.py run|sweep|compare|curve`.
 
 ## 6. Reading a report

@@ -42,10 +42,9 @@ cuObject's DC token, set `CUFILE_ENV_PATH_JSON=${KVBENCH_DIR}/cuobj_ext.json` (R
 ```bash
 ./deploy.sh && ./deploy.sh --rdma          # every host: "setup complete", "connected to RDMA fabric: True"
 cd /opt/kvbench-v3
-./venv/bin/pip install -q "moto[server]" && ./tests/test_e2e.sh     # ~15 min, must end ALL OK
+./tests/test_e2e.sh     # unittest suite through bin/aeiou; MinIO at ~/.local/aeiou-tools/minio
 ./mount.sh nfs-rdma && ./mount.sh nfs-tcp && ./mount.sh local-nvme # mounts + records options per host
-source cluster.env; for h in "${HOSTS[@]}"; do ssh $h "cd /opt/kvbench-v3 && source cluster.env && \
-  CUFILE_ENV_PATH_JSON=/opt/kvbench-v3/cuobj.json ./venv/bin/python rdma_check.py"; done   # both MATCH
+source cluster.env; for h in "${HOSTS[@]}"; do ssh $h "ibv_devinfo | grep -E 'hca_id|state'"; done
 ```
 
 ## 3. Storage curves (about 10 minutes per target and background level)
@@ -76,11 +75,11 @@ rate for your trace (reuse v1's 2000-session agentic trace; it is cloned if a ra
 mkdir -p traces && cp /opt/kvbench/traces/agentic_lab_2000s.jsonl traces/
 FLEET="--trace traces/agentic_lab_2000s.jsonl --model mixtral-8x22b --gpu H100 --tp 8 \
   --nodes 6 --hosts 16 --dram-kv-gib 1365 --duration-s 3600"
-./venv/bin/python schedule.py build $FLEET --tiers shared --shared-cap-gib 20000 --arrival-rate 0.2 \
+python3 schedule.py build $FLEET --tiers shared --shared-cap-gib 20000 --arrival-rate 0.2 \
   --out sched/probe > /dev/null
 python3 -c "import json;s=json.load(open('sched/probe/summary.json'));print(s['concurrency']);\
 print('gpu',s['gpu_feasibility']);print('shared',s['tiers']['shared'])"
-./venv/bin/python analyze.py curve --logs curves/s3r-bg2 --sched sched/probe | grep Predicted
+python3 analyze.py curve --logs curves/s3r-bg2 --sched sched/probe | grep Predicted
 ```
 
 - Live sessions and per-tier GB/s scale roughly linearly with the rate. Choose a top rate whose
@@ -104,7 +103,7 @@ Then one change at a time:
 
 | Run | Change |
 |---|---|
-| S3 over TCP | `SHARED_TARGET=s3-tcp` (and `s3-boto` for the same client stack as RDMA) |
+| S3 over TCP | `SHARED_TARGET=s3-tcp` |
 | NFS over RDMA / TCP | `SHARED_TARGET=nfs-rdma` / `nfs-tcp` |
 | Local NVMe only | `BUILD="$FLEET --tiers local --local-cap-gib <GiB per server>"` |
 | Local + shared | `BUILD="$FLEET --tiers both --local-cap-gib <GiB> --shared-cap-gib 20000"` |
@@ -114,7 +113,7 @@ Then one change at a time:
 
 Local capacity is per GPU server; each UVM holds 2.67 servers' worth, so
 `--local-cap-gib` × 2.67 must fit its NVMe. Value of the shared tier at one rate:
-`./venv/bin/python analyze.py compare --runs runs/nvme-r<r> runs/nvme-s3r-r<r>`.
+`python3 analyze.py compare --runs runs/nvme-r<r> runs/nvme-s3r-r<r>`.
 
 ## 6. Results
 

@@ -11,7 +11,7 @@
 #   STORAGE_NODES=1     storage nodes behind the shared tier
 #   STORAGE_CACHE_GIB=  storage-side cache size
 #   STOP_ON_FAIL=1  CLEANUP=1
-#   ANALYZE="..."       extra analyze.py args;  EXTRA="..." extra replay.py args
+#   ANALYZE="..."       extra analyze.py args;  EXTRA="..." extra runner.py host args
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./lib.sh
@@ -36,13 +36,13 @@ print(f\"  {c['mean_live_sessions']} live sessions (peak {c['peak_live_sessions'
 GPU prefill peak {g['peak_minute_util']:.0%}\")" | tee -a "$LOG"
   grep -h WARNING "sched/$NAME.log" | tee -a "$LOG" || true
   say "run $NAME"
-  replay_all "sched/$NAME" "runs/$NAME" --speedup 1 --run-id "$NAME" "${EXTRA_ARR[@]}" | tee -a "$LOG"
+  run_all "sched/$NAME" "runs/$NAME" --speedup 1 --run-id "$NAME" "${EXTRA_ARR[@]}" | tee -a "$LOG"
   $PY analyze.py run --logs "runs/$NAME" "${analyze_args[@]}" | tail -1 | tee -a "$LOG"
   dirs+=("runs/$NAME")
   verdict=$($PY -c "import json;print(json.load(open('runs/$NAME/result.json'))['verdict'])")
   if [[ "$CLEANUP" == "1" ]]; then
     for T in $(tiers_of "sched/$NAME"); do
-      replay_all "sched/$NAME" "runs/$NAME-cleanup-$T" --mode cleanup --tier "$T" --run-id "$NAME" > /dev/null
+      run_all "sched/$NAME" "runs/$NAME-cleanup-$T" --mode cleanup --tier "$T" --run-id "$NAME" > /dev/null
     done
   fi
   if [[ "$verdict" == "INVALID" ]]; then say "STOP: $NAME is client-bound; fix the load generators first"; break; fi

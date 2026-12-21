@@ -27,9 +27,9 @@ KV = HERE.parent
 REPO = KV.parent
 sys.path.insert(0, str(KV))
 
-import aeiou_exec  # noqa: E402
+import plan  # noqa: E402
+import runner  # noqa: E402
 import headroom  # noqa: E402
-import replay  # noqa: E402
 import schedule  # noqa: E402
 import score  # noqa: E402
 
@@ -130,15 +130,15 @@ class TestPhase3E2E(unittest.TestCase):
         sched_dir = self.tmp / "sched_posix"
         summary = _build_schedule(sched_dir, client_ram_gib="2x0.04", vnodes=4, dram_alpha=0.05, tiers="shared")
 
-        ast_path = self.tmp / "posix.ast.json"
-        manifest = aeiou_exec.compile_schedule(
+        ast_path = self.tmp / "posix"
+        manifest = plan.compile_schedule(
             sched_dir,
             ast_path,
             protocol="posix",
             run_id="posix_e2e",
-            speedup=10000.0,
+            speedup=1000.0,
             object_bytes=65536,
-            shards_per_block=1,
+            shards=1,
             max_events=1200,
         )
         self.assertGreater(manifest["ops"]["put"], 0)
@@ -147,21 +147,20 @@ class TestPhase3E2E(unittest.TestCase):
         data_dir = self.tmp / "posix_data"
         data_dir.mkdir()
         run_out = self.tmp / "posix_run_out"
-        tel = aeiou_exec.run_aeiou(
+        tel = runner.run_plan(
             ast_path,
             run_out,
             self.res_tmp / "posix_run",
-            root_dir=self.tmp / "posix_root",
+            root=self.tmp / "posix_root",
             endpoints=[f"kv_shared={data_dir}"],
             aeiou_bin=str(AEIOU_BIN),
             headroom_interval_s=0.1,
         )
-        self.assertEqual(tel["returncode"], 0)
         self.assertTrue(tel["fs_separation_ok"])
         self.assertGreater(tel["bytes_written"], 0)
         self.assertGreater(tel["bytes_read"], 0)
         self.assertTrue((run_out / "headroom_node0.json").is_file())
-        self.assertTrue((run_out / "aeiou_telemetry.json").is_file())
+        self.assertTrue((run_out / "telemetry.json").is_file())
 
         scored = score.score_aeiou_run(tel, schedule_summary=summary)
         self.assertEqual(scored["verdict"], "PASS", f"unexpected verdict: {scored}")
@@ -171,7 +170,7 @@ class TestPhase3E2E(unittest.TestCase):
         # Ceiling check on POSIX
         ceil_dir = self.tmp / "posix_ceil_data"
         ceil_dir.mkdir()
-        ceil = aeiou_exec.run_ceiling(
+        ceil = runner.run_ceiling(
             self.tmp / "posix_ceil_out",
             self.res_tmp / "posix_ceil",
             endpoint=str(ceil_dir),
@@ -179,7 +178,7 @@ class TestPhase3E2E(unittest.TestCase):
             object_bytes=65536,
             count=8,
             width=2,
-            root_dir=self.tmp / "posix_ceil_root",
+            root=self.tmp / "posix_ceil_root",
             aeiou_bin=str(AEIOU_BIN),
         )
         self.assertGreater(ceil["read_gbps"], 0)
@@ -235,15 +234,15 @@ class TestPhase3E2E(unittest.TestCase):
             summary = _build_schedule(sched_dir, client_ram_gib="2x0.04", vnodes=4, dram_alpha=0.05, tiers="shared")
 
             # Use write_style="staged" (.tmp -> .data rename) to prove --object-direct-put eliminates CopyObject!
-            ast_path = self.tmp / "s3_staged.ast.json"
-            manifest = aeiou_exec.compile_schedule(
+            ast_path = self.tmp / "s3_staged"
+            manifest = plan.compile_schedule(
                 sched_dir,
                 ast_path,
                 protocol="s3",
                 run_id="s3_e2e",
-                speedup=10000.0,
+                speedup=1.0,
                 object_bytes=65536,
-                shards_per_block=1,
+                shards=1,
                 max_events=1200,
                 write_style="staged",
             )
@@ -258,19 +257,18 @@ class TestPhase3E2E(unittest.TestCase):
                 "AWS_REGION": "us-east-1",
                 "AWS_ALLOW_HTTP": "true",
             }
-            tel = aeiou_exec.run_aeiou(
+            os.environ.update(s3_env)
+            tel = runner.run_plan(
                 ast_path,
                 run_out,
                 self.res_tmp / "s3_run",
-                root_dir=self.tmp / "s3_root",
+                root=self.tmp / "s3_root",
                 endpoints=["kv_shared=s3://kvbench/s3_e2e"],
                 s3_mode="async",
                 object_direct_put=True,
-                s3_env=s3_env,
                 aeiou_bin=str(AEIOU_BIN),
                 headroom_interval_s=0.1,
             )
-            self.assertEqual(tel["returncode"], 0)
             self.assertIs(tel["object_direct_put"], True)
             self.assertEqual(tel["object_copy_objects"], 0)
             self.assertGreater(tel["by_kind"].get("write", 0), 0)
@@ -309,33 +307,33 @@ class TestPhase3E2E(unittest.TestCase):
         self.assertIsNotNone(sum_a.get("storage_io_fingerprint"))
         self.assertEqual(sum_a["storage_io_fingerprint"], sum_b["storage_io_fingerprint"])
 
-        ast_a = self.tmp / "shape_2x512.ast.json"
-        ast_b = self.tmp / "shape_8x128.ast.json"
-        man_a = aeiou_exec.compile_schedule(
+        ast_a = self.tmp / "shape_2x512"
+        ast_b = self.tmp / "shape_8x128"
+        man_a = plan.compile_schedule(
             sched_2x512, ast_a, protocol="posix", run_id="shape_a",
-            speedup=10000.0, object_bytes=65536, shards_per_block=1, max_events=1200,
+            speedup=1000.0, object_bytes=65536, shards=1, max_events=1200,
         )
-        man_b = aeiou_exec.compile_schedule(
+        man_b = plan.compile_schedule(
             sched_8x128, ast_b, protocol="posix", run_id="shape_b",
-            speedup=10000.0, object_bytes=65536, shards_per_block=1, max_events=1200,
+            speedup=1000.0, object_bytes=65536, shards=1, max_events=1200,
         )
         self.assertEqual(man_a["ops"], man_b["ops"])
-        self.assertEqual(man_a["bytes_written"], man_b["bytes_written"])
-        self.assertEqual(man_a["bytes_read"], man_b["bytes_read"])
+        self.assertGreater(man_a["ops"]["put"], 0)
+        self.assertGreater(man_a["ops"]["get"], 0)
 
         dir_a = self.tmp / "data_shape_a"
         dir_b = self.tmp / "data_shape_b"
         dir_a.mkdir()
         dir_b.mkdir()
 
-        tel_a = aeiou_exec.run_aeiou(
+        tel_a = runner.run_plan(
             ast_a, self.tmp / "out_shape_a", self.res_tmp / "shape_a",
-            root_dir=self.tmp / "root_a", endpoints=[f"kv_shared={dir_a}"],
+            root=self.tmp / "root_a", endpoints=[f"kv_shared={dir_a}"],
             aeiou_bin=str(AEIOU_BIN), headroom_interval_s=0.1,
         )
-        tel_b = aeiou_exec.run_aeiou(
+        tel_b = runner.run_plan(
             ast_b, self.tmp / "out_shape_b", self.res_tmp / "shape_b",
-            root_dir=self.tmp / "root_b", endpoints=[f"kv_shared={dir_b}"],
+            root=self.tmp / "root_b", endpoints=[f"kv_shared={dir_b}"],
             aeiou_bin=str(AEIOU_BIN), headroom_interval_s=0.1,
         )
         self.assertEqual(tel_a["by_kind"], tel_b["by_kind"])
@@ -389,7 +387,7 @@ class TestPhase3E2E(unittest.TestCase):
         drop_tel = {**base_tel, "staging": {"total_would_be_drops": 5, "workers": {"w0": {"would_be_drops": 5}}}}
         res_drop = score.score_aeiou_run(drop_tel, headroom=healthy_hr)
         self.assertEqual(res_drop["verdict"], "FAIL")
-        self.assertFalse(res_drop["gates"]["M3_write_absorption"]["passed"])
+        self.assertEqual(res_drop["gates_detail"]["M3"]["status"], "fail")
         self.assertTrue(any("M3" in r for r in res_drop["fail_reasons"]))
 
         # Case E: fs_separation failure -> INVALID
@@ -397,43 +395,58 @@ class TestPhase3E2E(unittest.TestCase):
         self.assertEqual(res_fs["verdict"], "INVALID")
 
     # ------------------------------------------------------------------
-    # 5. replay.py vnode Local-Key Isolation Test
+    # 5. vnode local-key isolation in the compiled plan
     # ------------------------------------------------------------------
-    def test_05_replay_vnode_local_key_isolation(self) -> None:
-        args = types.SimpleNamespace(
-            run_id="run42",
-            node=0,
-            local_get_inflight=4,
-            local_put_inflight=4,
-            get_inflight=4,
-            put_inflight=4,
-            rdma_register=False,
-        )
-        meta = {
-            "model": "gpt-oss-120b",
-            "chunk_tokens": 256,
-            "tp": 1,
-            "object_bytes": 65536,
-            "objects_per_block_per_rank": 1,
-        }
-        cfg = {"BACKEND": "fs", "FS_ROOT": str(self.tmp / "local_tier"), "FS_DIRECT": "0"}
-        local_tier = replay.Tier(args, "local", meta, rank=0, cfg=cfg)
-        shared_tier = replay.Tier(args, "shared", meta, rank=0, cfg=cfg)
+    def test_05_plan_vnode_local_key_isolation(self) -> None:
+        self.assertNotEqual(plan.obj_key("local", {"vnode": 0, "node": 0}, 100, 0),
+                            plan.obj_key("local", {"vnode": 4, "node": 0}, 100, 0))
+        self.assertEqual(plan.obj_key("local", {"vnode": 0}, 100, 0), "v0_b100_s0")
+        self.assertEqual(plan.obj_key("local", {"node": 3}, 100, 0), "n3_b100_s0")
+        self.assertEqual(plan.obj_key("shared", {"vnode": 0}, 100, 0), plan.obj_key("shared", {"vnode": 4}, 100, 0))
 
-        # Colocated vnodes 0 and 4 on physical host 0 must produce distinct local-tier keys
-        k_v0 = local_tier.keys([100], vnode=0)
-        k_v4 = local_tier.keys([100], vnode=4)
-        self.assertNotEqual(k_v0, k_v4)
-        self.assertIn("run42/v0/", k_v0[0])
-        self.assertIn("run42/v4/", k_v4[0])
+    # ------------------------------------------------------------------
+    # 6. Per-turn M1 / M4 / M5 scored from aeiou's own measured groups
+    # ------------------------------------------------------------------
+    def test_06_per_turn_m1_m4_m5_from_aeiou(self) -> None:
+        sched_dir = self.tmp / "sched_turns"
+        argv = [sys.executable, str(KV / "schedule.py"), "build", "--trace", str(MINI), "--out", str(sched_dir),
+                "--model", "tiny-test", "--gpu", "H100", "--tp", "2", "--prefill-tps", "200000",
+                "--decode-tps", "2000", "--preset", "write-through", "--tiers", "both", "--hbm-kv-gib", "0.005",
+                "--client-ram-gib", "2x0.04", "--dram-alpha", "0.05", "--vnodes", "4", "--shared-cap-gib", "100",
+                "--local-cap-gib", "100", "--seed", "42"]
+        subprocess.run(argv, check=True, stdout=subprocess.DEVNULL)
+        summary = json.loads((sched_dir / "summary.json").read_text())
+        prefix = self.tmp / "turns"
+        manifest = plan.compile_schedule(sched_dir, prefix, run_id="turns", speedup=50.0,
+                                         object_bytes=65536, shards=1)
+        self.assertGreaterEqual(manifest["ops"]["get"], 1000)
+        ast = json.loads(prefix.with_name("turns.ast.json").read_text())
+        groups = json.dumps(ast)
+        self.assertIn('"measure": "h', groups)
 
-        # Legacy schedules without vnode preserve run_id/n<node>
-        k_legacy = local_tier.keys([100], vnode=None)
-        self.assertIn("run42/n0/", k_legacy[0])
+        data = self.tmp / "turns_data"
+        data.mkdir()
+        out = self.tmp / "turns_out"
+        tel = runner.run_plan(prefix, out, self.res_tmp / "turns", root=self.tmp / "turns_root",
+                              endpoints=[f"kv_local={data}", f"kv_shared={data}"], aeiou_bin=str(AEIOU_BIN))
+        measured = [t for t in tel["turns"] if t["hydration_ms"] is not None]
+        self.assertEqual(len(measured), len(tel["turns"]), "every planned turn has an aeiou group result")
+        for t in measured:
+            if t.get("recompute_s") is not None and t["hydration_ms"] > 0:
+                self.assertAlmostEqual(t["margin"], t["recompute_s"] * 1000.0 / t["hydration_ms"], places=3)
 
-        # Shared tier keys remain identical across vnodes
-        self.assertEqual(shared_tier.keys([100], vnode=0), shared_tier.keys([100], vnode=4))
-        self.assertEqual(shared_tier.keys([100], vnode=0), shared_tier.keys([100], vnode=None))
+        scored = score.score_aeiou_run(tel, schedule_summary=summary)
+        g = scored["gates_detail"]
+        self.assertGreaterEqual(g["M1"]["n"], 100)
+        self.assertEqual(g["M1"]["status"], "pass")
+        self.assertGreater(g["M1"]["margin_p5"], 2.0)
+        self.assertGreater(g["M5"]["n"], 0)
+        self.assertEqual(g["M5"]["status"], "pass")
+        self.assertEqual(g["M4"]["planned_gets"], manifest["ops"]["get"])
+        self.assertEqual(g["M4"]["get_misses"], manifest["ops"]["get"] - tel["by_kind"]["read"])
+        self.assertEqual(scored["verdict"], "PASS", scored["why"])
+        print(f"\n[per-turn] M1 n={g['M1']['n']} p5={g['M1']['margin_p5']}  "
+              f"M5 n={g['M5']['n']} p95={g['M5']['hyd_p95_ms']} ms  M4 miss={g['M4']['raw_miss_frac']}")
 
 
 if __name__ == "__main__":

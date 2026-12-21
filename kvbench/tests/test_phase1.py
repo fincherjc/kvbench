@@ -350,12 +350,12 @@ class TestVirtualNodes(Fixtures):
         from models import node_kv_capacity
         meta, _, _ = read_sched(out)
         self.assertAlmostEqual(meta["hbm_kv_gib"], round(node_kv_capacity("H100", "tiny-test", 2, 2)["hbm_kv_gib"], 1))
-        self.assertEqual(meta["topology"]["dram_kv_gib_per_vnode"], 0.5 * 1024 / 4)
+        # default: 2 x (2 x H100 80 GiB) = 320 -> nearest power of two = 256 GiB per virtual node
+        self.assertEqual(meta["topology"]["dram_kv_gib_per_vnode"], 256.0)
 
     def test_errors(self):
         base = ["--trace", str(MINI), *BASE_ARGS, "--tiers", "shared", "--out", str(self.tmp / "e")]
         for bad in (["--client-ram-gib", "512,512"],                       # no --vnodes
-                    ["--vnodes", "8"],                                      # no --client-ram-gib
                     ["--client-ram-gib", "512", "--vnodes", "4", "--dram-kv-gib", "3"],
                     ["--client-ram-gib", "0,5", "--vnodes", "4"],
                     ["--client-ram-gib", "512,512", "--vnodes", "4", "--placement", "0,0,0,0"]):

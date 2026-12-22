@@ -1,0 +1,304 @@
+<h1>kvbench-v3: External KV-Cache Storage Benchmark</h1>
+<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page documents <strong>kvbench-v3</strong> as committed on <code>main</code> (base commit <code>c2fbaab</code>). Every flag, default, formula, file path, and verdict rule below was verified directly against the committed codebase (<code>kvbench/schedule.py</code>, <code>vnodes.py</code>, <code>plan.py</code>, <code>runner.py</code>, <code>score.py</code>, <code>headroom.py</code>, <code>prefill.py</code>, <code>lib.sh</code>, <code>sessions.sh</code>, <code>targets/*.env</code>, <code>cluster.env.example</code>, <code>gpuprofiles/*.json</code>).</p></ac:rich-text-body></ac:structured-macro>
+<ac:structured-macro ac:name="toc" />
+<hr />
+<h2>1. The Goal</h2>
+<p><strong>kvbench-v3</strong> measures the <strong>maximum number of concurrent LLM inference sessions</strong> (and equivalent GPU servers) that an external storage tier — <strong>local NVMe</strong>, <strong>NFS (TCP or RDMA)</strong>, or <strong>S3 (HTTP, HTTPS, or RDMA/cuObject)</strong> — can sustain as a deep KV-cache tier behind GPU HBM and host DRAM, without requiring GPUs.</p>
+<p>A deep storage tier earns its place in an LLM serving stack when, at a given concurrent-session load, it simultaneously satisfies five operational properties:</p>
+<ol>
+<li><strong>Beats GPU recompute (M1):</strong> Restoring parked KV-cache blocks from storage is at least <code>2.0x</code> faster than recomputing those tokens on the GPU (p5 margin).</li>
+<li><strong>Keeps up with read demand (M2):</strong> Issued storage reads keep up with their planned timeline (<code>&gt;= 0.95</code> keep-up based on <code>aeiou</code> timeline lag p99).</li>
+<li><strong>Absorbs write bursts (M3):</strong> New KV-cache writes drain into storage without overflowing the host DRAM write-staging buffer (<code>&lt;= 1%</code> would-be drops).</li>
+<li><strong>Serves written blocks when needed (M4):</strong> Read-after-write visibility holds across turns and clients (<code>&lt;= 1%</code> missing objects on planned GETs).</li>
+<li><strong>Meets the user latency budget (M5):</strong> Warm resume hydration finishes within <code>1,000 ms</code> at p95 for 8k–64k-token fetches.</li>
+</ol>
+<p>Headline throughput is reported in <strong>tokens/sec</strong> (<code>mlperf_metrics.storage_throughput_tokens_per_s</code>) and <strong>GB/s</strong> (<code>aggregate_read_bw_gbps</code>, <code>aggregate_write_bw_gbps</code>), alongside <strong>mean/peak live sessions</strong>, <strong>GPUs supported</strong>, and <strong>GPUs per storage node</strong>, identifying exactly which gate binds first.</p>
+<hr />
+<h2>2. Why This New Method Is Needed</h2>
+<h3>Why synthetic storage microbenchmarks (<code>fio</code>, <code>warp</code>) miss KV-cache reality</h3>
+<p>Conventional storage benchmarks measure steady-state IOPS, bandwidth, or latency at fixed block sizes and queue depths. External KV-cache traffic behaves fundamentally differently:</p>
+<ul>
+<li><strong>HBM and DRAM filter the stream:</strong> GPU HBM and host DRAM absorb the hottest prefix reuse. External storage only sees what misses both upper tiers — creating a filtered, skewed working set that flat synthetic distributions do not capture.</li>
+<li><strong>Bursty multi-turn restores:</strong> A resuming chat or agent session suddenly fetches an entire multi-thousand-token prefix in a tight burst (lookups followed by parallel GETs), then goes quiet during prefill, decode, and user think time.</li>
+<li><strong>Read-after-write dependencies:</strong> Blocks written at the end of turn <em>k</em> must be readable on turn <em>k+1</em>, potentially from a different inference server on a shared tier.</li>
+<li><strong>Capacity-driven evictions:</strong> Finite local or shared tiers generate periodic <code>DELETE</code> (<code>unlink</code>) waves mixed into active reads and writes.</li>
+<li><strong>Model-specific geometry:</strong> Object sizes depend on model KV bytes/token, chunk size (<code>128</code>/<code>256</code>/<code>512</code> tokens), tensor-parallel rank count (<code>--tp</code>), and layer-wise sharding (<code>--layer-groups</code>).</li>
+</ul>
+<h3>Why live GPU clusters are the wrong tool for storage qualification</h3>
+<p>Running a full GPU serving fleet (vLLM, SGLang, Dynamo) to qualify storage backends is slow, expensive, and noisy:</p>
+<ul>
+<li><strong>GPU tax and scarcity:</strong> Tying up 8–64+ H100/B200/MI300X servers just to characterize NFS vs. S3 storage costs orders of magnitude more than CPU load generators.</li>
+<li><strong>Confounded measurements:</strong> Scheduler batching, CUDA graph jitter, KV-connector threading, and GPU prefill contention obscure whether a latency spike came from the serving engine or from storage.</li>
+<li><strong>Poor cross-backend reproducibility:</strong> Live closed-loop inference drifts in timing between runs, making strict apples-to-apples comparisons across local NVMe, NFSv4.2, and S3 difficult.</li>
+</ul>
+<p><strong>kvbench-v3&#x27;s answer:</strong> Simulate the upper memory hierarchy (GPU HBM + host DRAM) offline as metadata over real multi-turn traces, emit the exact deterministic storage-facing I/O stream, and replay it at real time on real storage using native C++ <code>bin/aeiou</code> from lightweight CPU clients.</p>
+<hr />
+<h2>3. How I/O Is Simulated (<code>schedule.py</code>)</h2>
+<p><code>schedule.py build</code> converts a multi-turn LLM trace into per-client storage schedules (<code>node0.jsonl</code>..<code>nodeN.jsonl</code> + <code>summary.json</code>) without touching storage.</p>
+<h3>Trace ingestion and load modes</h3>
+<ul>
+<li>*Supported formats (<code>--trace-format</code>):* <code>auto</code> (default), <code>aiperf</code>, <code>mooncake</code>, <code>azure</code>, <code>sharegpt</code>, <code>agentx</code>, <code>prompt-trace</code>. AIPerf/Mooncake JSONL (<code>.gz</code> supported) preserves recorded <code>hash_ids</code> and inter-turn timing directly; other formats are adapted to the canonical <code>aeiou</code> prompt-trace v1 schema.</li>
+<li>*Session mode (<code>--arrival-rate R</code>, recommended for scored ladders):* Starts sessions as a Poisson stream at <code>R</code> sessions/sec while preserving real prefill, decode, and think-time intervals. Concurrency equals <code>arrival_rate x session_lifetime</code>. Replayed at <code>--speedup 1</code>.</li>
+<li>*Rate mode (<code>--node-input-tps</code>):* Rescales the entire trace timeline to hit a target input token rate per client (useful for quick stress tests, though it compresses think time as well as arrivals).</li>
+<li><strong>GPU feasibility check:</strong> <code>summary.json</code> records <code>gpu_feasibility</code> and warns if peak GPU prefill demand exceeds 100% of the simulated fleet&#x27;s capacity.</li>
+</ul>
+<h3>3-tier LRU memory model (metadata-only HBM and DRAM)</h3>
+<p>For each simulated GPU server (virtual node), <code>schedule.py</code> maintains exact LRU metadata caches for GPU HBM and host DRAM, backed by the configured external storage tiers (<code>--tiers local|shared|both</code>):</p>
+<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[Tier 1: GPU HBM KV   = (hbm_per_gpu_gib - weights_per_gpu - runtime_reserve_per_gpu_gib) x gpus_per_vnode
+                       (override: --hbm-kv-gib)
+
+Tier 2: Host DRAM KV = min(2 x GPU KV pool, host_dram_gib_per_8gpu x gpus_per_vnode / 8)
+                       (SGLang HiCache 2x KV pool standard, clipped to physical server host DRAM;
+                        override: --dram-kv-gib)
+
+Tier 3: External Storage = Local NVMe (--tiers local), Shared NFS/S3 (--tiers shared), or Both (--tiers both)
+                           (capacity caps: --local-cap-gib, --shared-cap-gib; evictions emit DELETE ops)]]></ac:plain-text-body></ac:structured-macro>
+<p>Because HBM and host DRAM are simulated strictly as <strong>metadata</strong> sized from the GPU profile (<code>gpuprofiles/*.json</code>), the simulated DRAM tier never depends on the physical RAM of the benchmark client hosts. Small CPU UVMs replay the exact same GPU-server memory hierarchy.</p>
+<p>On every turn, the simulator walks the turn&#x27;s prefix blocks in order — checking HBM, then DRAM, then local storage (if enabled), then shared storage (if enabled). Everything up to the first miss is a cache hit; everything after the first miss is recomputed on the GPU. Only operations that reach Tier 3 emit storage I/O:</p>
+<table>
+<thead><tr><th>Operation</th><th>When emitted</th><th>Compiled <code>aeiou</code> ops</th></tr></thead>
+<tbody>
+<tr><td>Lookup (<code>stat</code> / <code>HEAD</code>)</td><td>Turn start: local tier first, then shared tier for blocks absent from local</td><td><code>stat</code> (expecting <code>ENOENT</code>)</td></tr>
+<tr><td><code>GET</code></td><td>After lookups for blocks expected in deep tier</td><td><code>open</code> (<code>RDONLY</code>, expecting <code>ENOENT</code>), <code>read</code>, <code>close</code></td></tr>
+<tr><td><code>PUT</code></td><td>After prefill (<code>write-through</code>) or on upper-tier eviction (<code>evict-chain</code>)</td><td><code>native</code>: <code>open</code>/<code>write</code>/<code>close</code>; <code>staged</code>: <code>.tmp</code> + <code>rename</code></td></tr>
+<tr><td><code>DELETE</code></td><td>When a deep tier exceeds <code>--local-cap-gib</code> or <code>--shared-cap-gib</code></td><td><code>unlink</code> (expecting <code>ENOENT</code>)</td></tr>
+</tbody>
+</table>
+<h3>Connector presets (<code>--preset</code>)</h3>
+<table>
+<thead><tr><th>Preset</th><th><code>write_policy</code></th><th><code>shared_policy</code></th><th><code>promote</code></th><th>Real-world analogue</th></tr></thead>
+<tbody>
+<tr><td><code>write-through</code> (default)</td><td><code>through</code></td><td><code>through</code></td><td>Yes</td><td>LMCache-style: every new KV chunk is written to the deep tiers after prefill (in <code>both</code>, written to local and shared); shared hits are promoted to local.</td></tr>
+<tr><td><code>evict-chain</code></td><td><code>writeback</code></td><td><code>evict</code></td><td>Yes</td><td>Tiered block managers (e.g., Dynamo KVBM): deep tiers only receive blocks evicted from the tier above (HBM -&gt; DRAM -&gt; local -&gt; shared).</td></tr>
+<tr><td><code>custom</code></td><td>Override</td><td>Override</td><td>Override</td><td>Any explicit combination of <code>--write-policy</code>, <code>--shared-policy</code>, and <code>--promote</code> / <code>--no-promote</code>.</td></tr>
+</tbody>
+</table>
+<h3>Block sharding and object geometry</h3>
+<p>Each trace block is mapped to storage objects matching tensor-parallel and layer-wise transfer geometry:</p>
+<ul>
+<li><code>object_bytes</code>: size of one KV chunk shard for one TP rank (derived from model KV bytes/token, <code>--kv-bytes</code>, <code>--chunk-tokens</code>, and <code>--layer-groups</code>; overridable via <code>--object-bytes</code> in <code>plan.py</code>).</li>
+<li><code>shards_per_block</code>: <code>objects_per_block_per_rank x tp</code> (overridable via <code>--shards-per-block</code> in <code>plan.py</code>). Each logical block read, write, or delete fans out to <code>shards_per_block</code> storage objects.</li>
+</ul>
+<h3>Deterministic <code>storage_io_fingerprint</code> (SHA-256)</h3>
+<p>In virtual-node mode (<code>--vnodes V</code>), <code>vnodes.py</code> computes a SHA-256 hash over the sorted aggregate storage I/O stream: every storage-tier <code>lookup</code>, <code>get</code>, <code>put</code>, and <code>delete</code> tuple <code>(time_ms, vnode, tier, op, block, bytes)</code>. Recorded in <code>summary.json</code> as <code>storage_io_fingerprint.sha256</code>, this hash is *provably independent of the physical client host count <code>P</code>*, guaranteeing apples-to-apples comparisons across client topologies and storage backends.</p>
+<hr />
+<h2>4. How Work Is Scheduled Across Client Nodes (<code>vnodes.py</code>, <code>cluster.env</code>)</h2>
+<h3>Virtual inference nodes (<code>V</code>) vs. physical client hosts (<code>P</code>)</h3>
+<p><strong>kvbench-v3</strong> decouples the <strong>simulated GPU fleet</strong> from the <strong>physical load-generator machines</strong>:</p>
+<ul>
+<li>*Virtual inference nodes (<code>--vnodes V</code>):* Each virtual node represents one GPU inference server with its own HBM LRU, DRAM LRU, and (if enabled) local NVMe LRU.</li>
+<li>*Session routing (<code>--routing</code>):* Sessions map to virtual nodes via <code>crc32(session_id) % V</code> (<code>sticky</code>, default) or a seeded random draw over <code>V</code> (<code>random</code>).</li>
+<li>*Packing onto physical hosts (<code>--nodes P</code>):* Virtual nodes are packed onto <code>P</code> physical client hosts listed in <code>cluster.env</code> (<code>HOSTS=(...)</code>) via <code>v % P</code> (default <code>--placement mod</code>) or an explicit comma-separated host map (<code>--placement &quot;0,0,0,0,1,1,1,1&quot;</code>). Each physical host receives its slice in <code>node0.jsonl</code>..<code>node&lt;P-1&gt;.jsonl</code>, with each record tagged with both <code>vnode</code> and <code>node</code>.</li>
+<li><strong>Shape invariance:</strong> Changing <code>P</code> (for example, adding client hosts to eliminate client CPU/NIC saturation) changes which host issues a record, <strong>never</strong> the aggregate storage I/O stream or <code>storage_io_fingerprint</code>.</li>
+</ul>
+<h3>Object key namespaces and cross-node prefix reuse</h3>
+<ul>
+<li><strong>Local tier keys:</strong> <code>v&lt;vnode&gt;_b&lt;block&gt;_s&lt;shard&gt;</code> (or <code>n&lt;node&gt;_b&lt;block&gt;_s&lt;shard&gt;</code> in legacy mode). Prefixing with <code>v&lt;vnode&gt;</code> ensures multiple virtual nodes colocated on the same physical client host never collide on local NVMe.</li>
+<li><strong>Shared tier keys:</strong> <code>b&lt;block&gt;_s&lt;shard&gt;</code>. Because shared-tier keys omit the virtual node ID, a block written by virtual node <em>A</em> on host 0 is directly readable by virtual node <em>B</em> on host 3 — faithfully modeling cluster-wide prefix reuse on NFS and S3.</li>
+</ul>
+<h3>Multi-client fleet barrier and rank-0 cleanup (<code>lib.sh</code>, <code>plan.py fleet</code>)</h3>
+<p>When <code>HOSTS</code> has more than one physical client (<code>P &gt; 1</code>):</p>
+<ol>
+<li>Every host compiles all <code>P</code> per-client plans and merges them via <code>plan.py fleet</code> into one shared fleet abstract (<code>fleet.ast.json</code>) where client <em>i</em> is actor instance <em>i</em> of a <code>client</code> actor with <code>count: P</code>.</li>
+<li>Each host runs <code>bin/aeiou</code> as rank <em>i</em> with <code>--ranks P --rank i --coordinator HOST:PORT</code> (default coordinator: <code>HOSTS[0]</code> on a random port 20000–39999, overridable via <code>KVBENCH_COORDINATOR</code> or <code>KVBENCH_COORD_PORT</code>).</li>
+<li><code>aeiou</code>&#x27;s coordinator holds all ranks at a single start barrier and releases them in lockstep.</li>
+<li><strong>Safe namespace cleanup:</strong> Before launch, each client empties its own local NVMe tier (<code>runner.py clean --tier local</code>). For the shared tier, <strong>only rank 0</strong> prepares/cleans the shared namespace, preventing one client from wiping shared blocks out from under another. (With <code>--read-only</code>, <code>--no-clean</code> is passed so prepopulated data remains intact.)</li>
+<li><strong>Shared results directory:</strong> <code>KVBENCH_RESULTS</code> (default <code>/dev/shm/kvbench-results</code>) must be on a filesystem accessible to the ranks and physically separate from any POSIX data mount. Rank 0 reads its own metrics from <code>this_host</code> in the merged <code>report.json</code>; ranks <code>1..P-1</code> read their own <code>rank-&lt;R&gt;.report.json</code>.</li>
+</ol>
+<hr />
+<h2>5. How I/O Is Compiled and Submitted to <code>aeiou</code> (<code>plan.py</code> -&gt; <code>runner.py</code> -&gt; <code>bin/aeiou</code>)</h2>
+<p>Python <strong>never</strong> sits in the data path. <code>plan.py</code> compiles each client&#x27;s schedule into a native <code>aeiou</code> v0.9 abstract syntax tree (<code>&lt;name&gt;.ast.json</code>, schema <code>ast: &quot;0.36&quot;</code>) plus a sidecar metadata file (<code>&lt;name&gt;.plan.json</code>), and <code>runner.py</code> hands the AST directly to the compiled <code>bin/aeiou</code> binary.</p>
+<h3>AST structure and open-loop timeline</h3>
+<ul>
+<li><strong>Namespaces:</strong> Declares <code>kv_local</code> and/or <code>kv_shared</code> with pattern <code>&lt;tier&gt;/{run_id}_{key}.{ext</code>}, <code>size: &quot;as_written&quot;</code>, and deterministic data seeds (<code>11</code> for local, <code>13</code> for shared). When the shared tier targets S3, <code>kv_shared</code> sets <code>&quot;protocol&quot;: &quot;s3&quot;</code>. Only namespaces declared by the plan receive <code>--endpoint</code> arguments at runtime.</li>
+<li>*Timeline (<code>order: &quot;run&quot;</code>):* The actor executes a single timeline <code>&quot;name&quot;: &quot;kv&quot;, &quot;order&quot;: &quot;run&quot;</code>. Setting <code>order: &quot;run&quot;</code> is mandatory for schedules with misses: without it, a <code>GET</code> whose <code>open</code> returns <code>ENOENT</code>/404 would still execute <code>read</code> on the failed handle and abort with <code>EBADF</code>. A 4 KiB seed object (<code>kvbenchseed</code>) is written, stat&#x27;d, and followed by a 50 ms (<code>BOOT_NS</code>) gap before lanes start so the order log exists prior to any expected <code>ENOENT</code>.</li>
+<li>*Open-loop <code>compute</code> gaps:* Between consecutive scheduled events on a lane, <code>plan.py</code> inserts <code>&quot;compute&quot;: {&quot;ns&quot;: delta_ns</code>} where <code>t_ns = round(t_ms * 1_000_000 / speedup)</code>. This preserves open-loop arrival pacing scaled by <code>--speedup</code> (always <code>1.0</code> for scored session-mode runs).</li>
+</ul>
+<h3>Parallel lanes, measured groups, and why <code>STORE_LANES = 1</code></h3>
+<p>Inside a <code>parallel</code> block, <code>plan.py</code> separates reads, writes, and deletes onto dedicated lanes so slow writes or evictions never stall read hydration:</p>
+<ul>
+<li>*Read lanes (<code>--read-lanes</code>, default <code>4</code>):* Sessions are deterministically sharded across read lanes by <code>crc32(sid) % read_lanes</code>, allowing concurrent turns from different sessions to overlap while preserving per-session turn order. Every turn&#x27;s lookups and <code>GET</code>s are wrapped in one measured group <code>&quot;group&quot;: {&quot;name&quot;: &quot;h&lt;rid&gt;&quot;, &quot;measure&quot;: &quot;h&lt;rid&gt;&quot;</code>} so <code>aeiou</code> natively records that turn&#x27;s exact hydration latency.</li>
+<li>*Write worker lane (<code>STORE_LANES = 1</code> + DRAM-sized <code>staging</code>):* All <code>PUT</code> groups (<code>measure: &quot;store_&lt;tier&gt;&quot;</code>) are submitted asynchronously via <code>&quot;submit&quot;: {&quot;workers&quot;: &quot;store&quot;</code>} to a single dedicated <code>store</code> worker lane with a byte-bounded staging buffer:</li>
+<ul>
+<li><strong>Default staging capacity:</strong> The node&#x27;s simulated host DRAM KV tier (<code>dram_kv_gib_per_vnode</code>), floored at the largest single store submission plus one object of slack (overridable via <code>--staging-bytes</code>). When in-flight submitted writes exceed this buffer, <code>aeiou</code> records a <strong>would-be drop</strong> (scored by M3).</li>
+<li>*Empirical rationale for <code>STORE_LANES = 1</code>:<strong> Keeping writes on one serialized worker lane is deliberate. Empirical testing against MinIO S3 showed that sharding both reads and writes per session caused many lanes to contend on the same objects, pushing host dispatch lateness p99 to </strong>12–21 ms* (exceeding <code>aeiou</code>&#x27;s 10 ms validity limit; 3–8 ms at 3–8 shards). Sharding <strong>only reads</strong> while keeping writes on <code>STORE_LANES = 1</code> kept host lateness p99 at <strong>~12 us</strong>, even with one read lane per session.</li>
+</ul>
+<li><strong>Delete lane:</strong> Capacity-eviction <code>unlink</code> operations run on their own lane at <code>del_t_ms</code>.</li>
+</ul>
+<h3>Write styles and backend transport parity</h3>
+<ul>
+<li>*<code>--write-style native</code> (default):* <code>open(WRONLY|CREAT|TRUNC)</code> -&gt; <code>write</code> -&gt; <code>close</code> directly to the final <code>.data</code> key (one PUT on S3).</li>
+<li>*<code>--write-style staged</code>:* Writes to a <code>.tmp</code> key and executes <code>rename</code> to <code>.data</code> (LMCache-style atomic publish). On S3, <code>runner.py</code> passes <code>--object-direct-put</code> so staged writes remain a single PUT of the final key rather than a slow <code>CopyObject</code> + <code>DELETE</code>.</li>
+<li>*POSIX / NFS <code>O_DIRECT</code>:* All shipped POSIX targets (<code>local-nvme</code>, <code>nfs-tcp</code>, <code>nfs-rdma</code>) set <code>FS_DIRECT=1</code>, causing <code>runner.py</code> to pass <code>--cache direct</code> to <code>aeiou</code> so every file open uses <code>O_DIRECT</code> and bypasses Linux page cache.</li>
+<li><strong>S3 transports:</strong> <code>runner.py</code> passes <code>--s3 async</code> (default), <code>--s3 blocking</code>, or <code>--s3 rdma</code> (NVIDIA cuObject with <code>CUFILE_ENV_PATH_JSON</code>). When a run combines POSIX local NVMe with async or RDMA S3, <code>runner.py</code> automatically selects <code>--posix io_uring</code> so both protocols share an event-driven I/O loop.</li>
+</ul>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[bin/aeiou run PLAN.ast.json --replicas 1 --root ROOT --results PREFIX \
+  --endpoint kv_shared=... [--endpoint kv_local=...] \
+  [--clean-namespaces] --no-drop-caches \
+  [--cache direct] [--posix io_uring] [--s3 async|blocking|rdma] [--object-direct-put] \
+  [--ranks R --rank i --coordinator HOST:PORT] \
+  --on-certain-failure continue]]></ac:plain-text-body></ac:structured-macro>
+<hr />
+<h2>6. How Results Are Measured (<code>runner.py</code>, <code>headroom.py</code>)</h2>
+<p>Every storage metric scored by <code>score.py</code> comes directly from <code>aeiou</code>&#x27;s native C++ instrumentation — never Python wall-clock timers around I/O calls.</p>
+<h3>Native <code>aeiou</code> measurements collected into <code>telemetry.json</code></h3>
+<ul>
+<li>*Per-turn hydration (<code>h&lt;rid&gt;</code>):* Extracted from <code>report.json</code> (<code>result.timeline.groups[&quot;h&lt;rid&gt;&quot;].max_ns</code>), converted to milliseconds, and paired with the turn&#x27;s prefill recompute time (<code>prefill.py</code> curve) to compute <code>margin = recompute_ms / hydration_ms</code>.</li>
+<li>*Timeline lag (<code>timeline.lag</code>):* <code>aeiou</code> records how far issued operations trail their planned timestamps as <code>p50_ns</code>, <code>p99_ns</code>, and <code>max_ns</code>. <code>score.py</code> uses <code>p99_ns</code> for M2.</li>
+<li>*Host dispatch lateness (<code>timeline.lateness</code>):* Recorded as <code>p95_ns</code>, <code>p99_ns</code>, and <code>max_ns</code>. If host dispatch lateness p99 exceeds <code>aeiou</code>&#x27;s <strong>10 ms</strong> internal validity limit, <code>aeiou</code> exits non-zero and <code>runner.py</code> flags <code>host_lateness_invalid: true</code>.</li>
+<li>*Write staging overflows (<code>timeline.staging</code>):* <code>runner.py</code> always passes <code>--on-certain-failure continue</code> so <code>aeiou</code> does not abort on the first staging overflow. Every would-be drop is counted across the full replay (<code>capacity_bytes</code>, <code>peak_bytes</code>, <code>backlog_peak_bytes</code>, <code>drops</code>, <code>first_drop</code>). Although <code>aeiou</code> exits 1 on overflow, <code>runner.py</code> preserves the report so <code>score.py</code> classifies it as a storage <strong>FAIL (M3)</strong> rather than an aborted run.</li>
+<li><strong>Read misses (aggregate and per-turn M4):</strong></li>
+<ul>
+<li><strong>Aggregate M4:</strong> <code>planned GETs</code> (<code>plan.ops.get</code>) minus <code>completed reads</code> (<code>report.by_kind.read</code>), since a planned GET whose <code>open</code> returns <code>ENOENT</code>/404 never executes <code>read</code>.</li>
+<li><strong>Per-turn M4:</strong> Decoded from <code>aeiou</code>&#x27;s binary run-order answer logs (<code>order/*.answers</code>, 32-byte records unpacked via <code>&lt;QqqBB</code> and matched to <code>planned_get_opens(ast)</code> via <code>xxh3.xxh3_64</code>), reporting <code>turns_with_misses</code>, <code>frac_turns_with_misses</code>, <code>mean_turn_miss_frac</code>, and <code>worst_turn_rid</code>.</li>
+</ul>
+<li><strong>Transport verification fields:</strong> <code>posix_cache</code> (<code>direct</code> vs <code>per-open</code>), <code>object_direct_put</code>, <code>object_copy_objects</code>, <code>s3_mode</code>, <code>by_kind</code>, <code>expected_errors</code>, <code>bytes_read</code>, <code>bytes_written</code>, <code>elapsed_s</code>.</li>
+</ul>
+<h3>Client headroom sampling (<code>headroom.py</code>) and <code>fs_separation</code></h3>
+<p>While <code>bin/aeiou</code> runs, <code>HeadroomSampler</code> samples the client host at 0.5–1 Hz using only Linux <code>/proc</code> and <code>/sys</code> (stdlib-only, zero per-op overhead):</p>
+<ul>
+<li><code>/proc/stat</code> -&gt; aggregate host CPU busy fraction (<code>cpu_busy_frac.p95</code>)</li>
+<li><code>/proc/net/dev</code> &amp; <code>/sys/class/net/&lt;iface&gt;/speed</code> -&gt; NIC throughput and line-rate utilization (<code>nic.util_frac_p95</code>)</li>
+<li><code>/proc/vmstat</code> -&gt; <code>pswpin + pswpout</code> swap delta (<code>swap_pages</code>)</li>
+<li>Client dispatch lateness (<code>dispatch_late_frac</code>, <code>dispatch_late_p95_ms</code>) and buffer-pool exhaustion (<code>buffer_exhaustion_count</code>)</li>
+</ul>
+<p>Before launching <code>aeiou</code>, <code>runner.py</code> also runs <code>check_fs_separation</code>, comparing <code>os.stat(...).st_dev</code> of the results parent directory against every POSIX data directory so benchmark telemetry writes never share a filesystem with the storage under test.</p>
+<hr />
+<h2>7. Score Gates (M1–M5), Verdicts (<code>PASS</code>/<code>FAIL</code>/<code>INVALID</code>), and Failure Diagnosis (<code>score.py</code>)</h2>
+<h3>The five storage score gates (M1–M5)</h3>
+<table>
+<thead><tr><th>Gate</th><th>Operational question</th><th>Exact formula / measurement</th><th>Pass threshold</th><th>Edge / unscored behavior</th></tr></thead>
+<tbody>
+<tr><td><strong>M1</strong> Token-rate margin</td><td>Is restoring from storage faster than GPU recompute?</td><td><code>p5</code> of <code>recompute_ms / hydration_ms</code> over warm turns fetching <code>&gt;= 8,192</code> tokens from storage</td><td><code>&gt;= 2.0x</code></td><td>Fewer than <code>100</code> qualifying turns (or uncalibrated prefill curve <code>calibrated: false</code>) -&gt; <code>unscored</code> (does not fail run)</td></tr>
+<tr><td><strong>M2</strong> Read keep-up</td><td>Do reads keep up with their planned arrival times?</td><td><code>min(1.0, max(0.0, 1 - timeline_lag_p99_s / elapsed_s))</code>, worst client</td><td><code>&gt;= 0.95</code></td><td>Missing <code>timeline_lag.p99_ms</code> on a replay client -&gt; <strong>INVALID</strong></td></tr>
+<tr><td><strong>M3</strong> Write absorption</td><td>Can storage drain writes without overflowing DRAM staging?</td><td><code>staging_would_be_drops / max(writes + drops, 1)</code></td><td><code>&lt;= 1%</code> (<code>0.01</code>)</td><td>Plan has writes but no <code>staging</code> telemetry -&gt; <strong>INVALID</strong></td></tr>
+<tr><td><strong>M4</strong> Read-after-write</td><td>Are written KV blocks readable when subsequent turns fetch them?</td><td><code>max(planned_gets - executed_reads, 0) / planned_gets</code> (plus per-turn miss breakdown)</td><td><code>&lt;= 1%</code> (<code>0.01</code>)</td><td>0 planned GETs -&gt; <code>0.0</code> (pass)</td></tr>
+<tr><td><strong>M5</strong> Resume latency</td><td>Does warm resume hydration stay within user TTFT budget?</td><td><code>p95</code> of <code>hydration_ms</code> over warm turns fetching <code>8,192–65,536</code> tokens</td><td><code>&lt;= 1,000 ms</code></td><td>No qualifying turns or budget <code>&lt;= 0</code> -&gt; <code>n/a</code> (does not fail run)</td></tr>
+</tbody>
+</table>
+<h3>Client-validity rules (<code>INVALID</code>) vs. storage failure (<code>FAIL</code>)</h3>
+<p><strong>kvbench-v3</strong> strictly separates <strong>client bottlenecks</strong> from <strong>storage bottlenecks</strong>. Storage is never penalized when a load generator is saturated or misconfigured:</p>
+<ol>
+<li>*<code>INVALID</code>* — Any validity check tripped:</li>
+<ul>
+<li>Client CPU busy <code>p95 &gt; 70%</code> (<code>cpu_max_frac = 0.70</code>)</li>
+<li>Client NIC utilization <code>p95 &gt; 80%</code> of line rate (<code>nic_max_frac = 0.80</code>)</li>
+<li>Client dispatch lateness fraction <code>&gt; 1%</code> or <code>p95 &gt; 50 ms</code></li>
+<li>Client swap activity <code>&gt; 0</code> pages or buffer-pool exhaustion <code>&gt; 0</code></li>
+<li><code>aeiou</code> host dispatch lateness <code>p99 &gt; 10 ms</code> (<code>host_lateness_invalid</code>)</li>
+<li><code>fs_separation</code> failed (results directory shares <code>st_dev</code> with a POSIX data directory)</li>
+<li>Missing <code>timeline_lag.p99_ms</code> on a replay client, or missing <code>staging</code> telemetry on a plan with writes</li>
+</ul>
+<li>*<code>FAIL</code>* — Client is valid, and one or more of M1–M5 failed (including M3 staging overflow on a healthy client). <code>binding</code> and <code>fail_reasons</code> name the exact failing gates.</li>
+<li>*<code>PASS</code>* — Client is valid and all scored gates pass.</li>
+</ol>
+<h3>Headline metrics (<code>result.json</code> -&gt; <code>mlperf_metrics</code>)</h3>
+<ul>
+<li><code>aggregate_read_bw_gbps</code> and <code>aggregate_write_bw_gbps</code>: aggregate read/write bandwidth in GB/s across all clients.</li>
+<li><code>hydration_p95_ms</code>: p95 hydration latency across all measured turns.</li>
+<li><code>storage_throughput_tokens_per_s</code>: <code>(total_bytes_read + total_bytes_written) / kv_bytes_per_token / elapsed_s</code>.</li>
+<li><code>total_bytes_read</code>, <code>total_bytes_written</code>, plus <code>load</code> (<code>mean_live_sessions</code>, <code>peak_live_sessions</code>, <code>resumes_per_s</code>, <code>hosts</code>, <code>gpus</code>) and <code>storage_io_fingerprint</code>.</li>
+</ul>
+<h3>Failure diagnosis table</h3>
+<table>
+<thead><tr><th>Outcome / Symptom</th><th>Likely root cause</th><th>What to inspect &amp; next action</th></tr></thead>
+<tbody>
+<tr><td><code>INVALID</code>: headroom gate tripped</td><td>Client CPU (&gt;70%), NIC (&gt;80%), swap, or buffers saturated</td><td>Check <code>headroom_node&lt;i&gt;.json</code> and <code>validity.headroom</code>. Add physical client hosts (<code>--nodes P</code>) — shape invariance preserves the exact storage workload. Compare against <code>curves.sh</code> ceiling.</td></tr>
+<tr><td><code>INVALID</code>: host lateness &gt; 10 ms</td><td><code>aeiou</code> could not dispatch on time (too many lanes, speedup &gt; 1, or overloaded host)</td><td>Check <code>telemetry.lateness.p99_ms</code>. Keep <code>--read-lanes</code> moderate (default 4) and use <code>--speedup 1</code>.</td></tr>
+<tr><td><code>INVALID</code>: <code>fs_separation</code></td><td>Results directory on the same filesystem (<code>st_dev</code>) as POSIX data</td><td>Point <code>KVBENCH_RESULTS</code> to <code>/dev/shm/kvbench-results</code> or a dedicated filesystem; check <code>fs_separation_issues</code>.</td></tr>
+<tr><td><code>INVALID</code>: missing lag p99 or staging</td><td>Older <code>runner.py</code>/<code>aeiou</code> binary or plan compiled without staging</td><td>Check <code>aeiou_cmd</code>, <code>plan.plan.json</code> (<code>staging_bytes</code>), and <code>telemetry.timeline_lag</code> / <code>staging</code>.</td></tr>
+<tr><td><code>FAIL M1</code></td><td>Resumes not &gt;= 2.0x faster than GPU recompute</td><td>Check <code>margin_p5</code>, prefill curve calibration (<code>calibrated: true</code>), and read bandwidth vs. ceiling.</td></tr>
+<tr><td><code>FAIL M2</code></td><td>Storage reads trail planned schedule (<code>keepup &lt; 0.95</code>)</td><td>Check <code>lag_p99_ms</code> and read bandwidth vs. ceiling; storage read throughput or concurrency limit reached.</td></tr>
+<tr><td><code>FAIL M3</code></td><td>Write staging buffer overflowed (<code>drops &gt; 1%</code>)</td><td>Check <code>staging.drops</code>, <code>capacity_bytes</code>, <code>peak_bytes</code>, and write bandwidth. Confirm <code>--on-certain-failure continue</code> in <code>aeiou_cmd</code>.</td></tr>
+<tr><td><code>FAIL M4</code></td><td>Missing objects on planned GETs (<code>raw_miss_frac &gt; 1%</code>)</td><td>Check <code>get_misses</code> and <code>per_turn</code> misses. Common causes: <code>--speedup &gt; 1</code> (reads overtake late writes), visibility delay, or misconfigured shared-tier cleanup.</td></tr>
+<tr><td><code>FAIL M5</code></td><td>Warm resume p95 latency &gt; 1,000 ms</td><td>Check <code>hyd_p95_ms</code>, storage tail latency, and <code>--read-lanes</code> concurrency.</td></tr>
+<tr><td>S3 slower than expected</td><td><code>CopyObject</code> path used instead of direct PUT</td><td>Verify <code>object_direct_put: true</code> and <code>object_copy_objects: 0</code> in <code>telemetry.json</code>.</td></tr>
+<tr><td>POSIX faster/slower than expected</td><td>Linux page cache hit instead of <code>O_DIRECT</code></td><td>Verify <code>posix_cache: &quot;direct&quot;</code> in <code>telemetry.json</code> and <code>FS_DIRECT=1</code> in <code>targets/*.env</code>.</td></tr>
+</tbody>
+</table>
+<hr />
+<h2>8. Why This Is the Right Approach &amp; Modeling Boundaries</h2>
+<h3>Three-pillar engineering justification</h3>
+<ol>
+<li><strong>Realistic KV-cache traffic without the GPU tax:</strong> Trace-driven replay through a 3-tier LRU captures real prefix sharing, HBM/DRAM filtering, bursty multi-turn hydration, read-after-write ordering, and capacity evictions — at a fraction of the cost and operational friction of a live GPU cluster.</li>
+<li><strong>Apples-to-apples comparison across NVMe, NFS, and S3:</strong> One deterministic <code>storage_io_fingerprint</code> (SHA-256), one native C++ engine (<code>bin/aeiou</code>), and identical M1–M5 gates let engineering teams compare local NVMe, NFSv4.2 (TCP/RDMA), and S3 (HTTP/HTTPS/RDMA) on the exact same operation stream.</li>
+<li><strong>Honest separation of client limits from storage limits:</strong> Automated headroom gating (CPU, NIC, swap, dispatch lateness), <code>fs_separation</code>, and ceiling probes (<code>curves.sh</code>) ensure an under-provisioned load generator yields <code>INVALID</code> rather than a false storage <code>FAIL</code>.</li>
+</ol>
+<h3>Candid modeling boundaries</h3>
+<p>To interpret results accurately, teams should keep four deliberate design boundaries in mind:</p>
+<ul>
+<li><strong>Open-loop replay vs. closed-loop backpressure:</strong> <code>kvbench-v3</code> replays turns on an open-loop timeline (<code>compute</code> gaps) rather than stalling future session arrivals when storage slows down. This is intentional — open-loop replay exposes the true saturation knee cleanly via M2 lag and M3 staging drops, whereas closed-loop serving would mask storage overload as lower request rate.</li>
+<li>*Single serialized write worker lane (<code>STORE_LANES = 1</code>):* Writes are intentionally serialized on one worker lane per client to eliminate cross-lane object contention that inflated S3 host dispatch lateness p99 to 12–21 ms. Multi-client deployments still achieve fleet-wide write concurrency across <code>P</code> ranks.</li>
+<li><strong>Offline LRU &amp; prefill curve abstraction:</strong> HBM/DRAM hit/miss decisions are computed offline in <code>schedule.py</code>, and GPU recompute time for M1 comes from a calibrated <code>prefillprofiles/*.json</code> curve (<code>T(n) = a + b*n + c*n^2</code> or piecewise-linear points) rather than live GPU execution. Uncalibrated curves (<code>calibrated: false</code>) keep M1 <code>unscored</code> by design.</li>
+<li><strong>Speedup compression caution:</strong> Replaying with <code>--speedup &gt; 1</code> compresses inter-turn gaps and can cause reads to overtake in-flight writes (tripping M4). All scored concurrent-session ladders must run at <code>--speedup 1</code>.</li>
+</ul>
+<hr />
+<h2>9. Knobs, Target Configs, and Running a Sessions Ladder</h2>
+<h3>9.1 <code>schedule.py build</code> flags</h3>
+<table>
+<thead><tr><th>Flag</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>--trace</code></td><td>required</td><td>Input trace (AIPerf/Mooncake JSONL <code>.gz</code> ok, or other supported format)</td></tr>
+<tr><td><code>--trace-format</code></td><td><code>auto</code></td><td><code>auto</code>, <code>aiperf</code>, <code>mooncake</code>, <code>azure</code>, <code>sharegpt</code>, <code>agentx</code>, <code>prompt-trace</code></td></tr>
+<tr><td><code>--model</code></td><td>required</td><td>Model name from <code>models.py</code> (<code>mistral-small-24b</code>, <code>mixtral-8x22b</code>, <code>gpt-oss-120b</code>, <code>dense-320k</code>, <code>tiny-test</code>)</td></tr>
+<tr><td><code>--gpu</code></td><td>required</td><td>GPU profile from <code>gpuprofiles/*.json</code> (aliases accepted)</td></tr>
+<tr><td><code>--tp</code></td><td><code>8</code></td><td>Tensor-parallel size = GPUs per server = objects per chunk</td></tr>
+<tr><td><code>--kv-bytes</code></td><td><code>2</code></td><td>KV element bytes: <code>2</code> = BF16/FP16, <code>1</code> = FP8</td></tr>
+<tr><td><code>--chunk-tokens</code></td><td><code>256</code></td><td>Chunk size in tokens: <code>128</code>, <code>256</code>, or <code>512</code></td></tr>
+<tr><td><code>--layer-groups</code></td><td><code>1</code></td><td>Split each chunk into N objects (layer-wise transfer)</td></tr>
+<tr><td><code>--vnodes</code></td><td>off</td><td>Fixed virtual inference node count <code>V</code> (enables shape-invariant virtual-node mode)</td></tr>
+<tr><td><code>--nodes</code></td><td><code>6</code> (or <code>1</code> with <code>--vnodes</code>)</td><td>Physical client hosts <code>P</code> (must equal length of <code>HOSTS</code> in <code>cluster.env</code>)</td></tr>
+<tr><td><code>--placement</code></td><td><code>mod</code></td><td>Virtual node -&gt; physical host map: <code>mod</code> (<code>v % P</code>) or <code>V</code> comma-separated host indices</td></tr>
+<tr><td><code>--hbm-kv-gib</code></td><td>from GPU profile</td><td>HBM KV capacity per virtual node</td></tr>
+<tr><td><code>--dram-kv-gib</code></td><td><code>min(2 x GPU KV pool, host_dram_gib_per_8gpu x gpus_per_vnode / 8)</code></td><td>Explicit host DRAM KV capacity per virtual node</td></tr>
+<tr><td><code>--tiers</code></td><td><code>shared</code></td><td><code>local</code>, <code>shared</code>, or <code>both</code></td></tr>
+<tr><td><code>--local-cap-gib</code></td><td>none</td><td>Local tier capacity per GPU server (required for <code>local</code> or <code>both</code>)</td></tr>
+<tr><td><code>--shared-cap-gib</code> (<code>--store-cap-gib</code>)</td><td><code>0</code> (unlimited)</td><td>Shared tier capacity; evictions emit <code>DELETE</code> ops</td></tr>
+<tr><td><code>--preset</code></td><td><code>write-through</code></td><td><code>write-through</code>, <code>evict-chain</code>, or <code>custom</code></td></tr>
+<tr><td><code>--write-policy</code>, <code>--shared-policy</code>, <code>--promote</code></td><td>from preset</td><td>Explicit overrides for <code>custom</code> preset</td></tr>
+<tr><td><code>--routing</code></td><td><code>sticky</code></td><td><code>sticky</code> (<code>crc32(session) % V</code>) or <code>random</code></td></tr>
+<tr><td><code>--arrival-rate</code>, <code>--sessions</code>, <code>--duration-s</code></td><td><code>0</code></td><td>Session mode: Poisson arrival rate (sessions/s), session count/cloning, arrival window</td></tr>
+<tr><td><code>--node-input-tps</code>, <code>--stagger-s</code></td><td><code>0</code></td><td>Rate mode: target input tok/s per client and start stagger</td></tr>
+<tr><td><code>--prefill-tps</code>, <code>--decode-tps</code>, <code>--warmup-frac</code>, <code>--seed</code></td><td>curve@32k, <code>60</code>, <code>0.1</code>, <code>1</code></td><td>Timing model, warm-up fraction, and RNG seed</td></tr>
+<tr><td><code>--out</code></td><td>required</td><td>Output schedule directory</td></tr>
+</tbody>
+</table>
+<h3>9.2 <code>plan.py</code> &amp; <code>runner.py</code> flags</h3>
+<table>
+<thead><tr><th>Tool &amp; Subcommand</th><th>Key Flags</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>plan.py compile / cleanup / prepopulate</code></td><td><code>--schedule</code>, <code>--out</code>, <code>--node</code>, <code>--tier</code>, <code>--protocol</code></td><td>required, required, all, <code>auto</code>, <code>posix</code></td><td>Compile per-client <code>.ast.json</code> + <code>.plan.json</code> (<code>posix</code> or <code>s3</code>)</td></tr>
+<tr><td><code>plan.py compile</code></td><td><code>--read-lanes</code>, <code>--write-style</code>, <code>--speedup</code>, <code>--staging-bytes</code></td><td><code>4</code>, <code>native</code>, <code>1.0</code>, DRAM KV tier</td><td>Read concurrency shards, <code>native</code>/<code>staged</code> writes, time scaling, M3 staging cap</td></tr>
+<tr><td><code>plan.py compile</code></td><td><code>--object-bytes</code>, <code>--shards-per-block</code>, <code>--prefill</code>, <code>--read-only</code>, <code>--no-lookups</code></td><td>from schedule / off</td><td>Object geometry overrides, prefill curve JSON, read-only / no-lookup modes</td></tr>
+<tr><td><code>plan.py fleet</code></td><td><code>--out PREFIX PLANS...</code></td><td>required</td><td>Merge <code>P</code> per-client plans into one multi-rank <code>fleet.ast.json</code></td></tr>
+<tr><td><code>runner.py host</code></td><td><code>--schedule</code>, <code>--node</code>, <code>--out</code>, <code>--mode</code>, <code>--speedup</code>, <code>--ranks</code>, <code>--rank</code>, <code>--coordinator</code></td><td><code>replay</code>, <code>1.0</code>, <code>1</code>, <code>0</code></td><td>Compile + execute <code>bin/aeiou</code> on a client host, collect <code>telemetry.json</code></td></tr>
+<tr><td><code>runner.py ceiling</code></td><td><code>--out</code>, <code>--results-prefix</code>, <code>--endpoint</code>, <code>--protocol</code></td><td><code>posix</code></td><td>Flat-out client bandwidth ceiling probe (<code>curves.sh</code>)</td></tr>
+<tr><td><code>analyze.py run / sweep</code></td><td><code>--k</code>, <code>--min-turns</code>, <code>--min-store-tokens</code>, <code>--resume-budget-ms</code>, <code>--storage-nodes</code></td><td><code>2.0</code>, <code>100</code>, <code>8192</code>, <code>1000</code>, <code>1</code></td><td>Score telemetry -&gt; <code>result.json</code> + <code>report.md</code>, or summarize sessions ladder</td></tr>
+</tbody>
+</table>
+<h3>9.3 Shipped storage targets (<code>kvbench/targets/*.env</code>) and <code>cluster.env</code></h3>
+<table>
+<thead><tr><th>Target file</th><th><code>BACKEND</code></th><th><code>TIER_KIND</code></th><th>Key transport settings</th></tr></thead>
+<tbody>
+<tr><td><code>local-nvme.env</code></td><td><code>fs</code></td><td><code>local</code></td><td>Local NVMe XFS/ext4 (<code>FS_ROOT=/mnt/nvme/kvbench</code>, <code>FS_DIRECT=1</code> -&gt; <code>--cache direct</code>)</td></tr>
+<tr><td><code>nfs-tcp.env</code></td><td><code>fs</code></td><td><code>shared</code></td><td>NFSv4.2 over TCP (<code>nconnect=16,rsize=1048576,wsize=1048576</code>, <code>FS_DIRECT=1</code>)</td></tr>
+<tr><td><code>nfs-rdma.env</code></td><td><code>fs</code></td><td><code>shared</code></td><td>NFSv4.2 over RDMA (<code>proto=rdma,port=20049,rsize=1048576,wsize=1048576</code>, <code>FS_DIRECT=1</code>)</td></tr>
+<tr><td><code>s3-tcp.env</code></td><td><code>s3</code></td><td><code>shared</code></td><td>S3 over HTTP (<code>S3_HTTP_ENDPOINT</code>, <code>--object-direct-put</code>)</td></tr>
+<tr><td><code>s3-tls.env</code></td><td><code>s3</code></td><td><code>shared</code></td><td>S3 over HTTPS (<code>S3_HTTPS_ENDPOINT</code>, <code>--object-direct-put</code>)</td></tr>
+<tr><td><code>s3-rdma.env</code></td><td><code>s3rdma</code></td><td><code>shared</code></td><td>S3 over RDMA via NVIDIA cuObject (<code>aeiou --s3 rdma</code>, <code>CUFILE_ENV_PATH_JSON=cuobj.json</code>)</td></tr>
+</tbody>
+</table>
+<p>Copy <code>kvbench/cluster.env.example</code> to <code>kvbench/cluster.env</code> and configure <code>HOSTS=(...)</code>, <code>SSH_USER</code>, <code>REMOTE_DIR</code>, <code>SHARED_TARGET</code>, <code>LOCAL_TARGET</code>, and your S3/NFS endpoints.</p>
+<h3>9.4 Running a concurrent-sessions ladder (<code>./sessions.sh</code>)</h3>
+<p><code>./sessions.sh PREFIX</code> automates the full ladder across increasing session arrival rates (<code>RATES</code>) at real time (<code>--speedup 1</code>), cleans up tiers between points, halts immediately on <code>INVALID</code> (or on <code>FAIL</code> when <code>STOP_ON_FAIL=1</code>), and prints the knee of the curve:</p>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[cd kvbench
+SHARED_TARGET=nfs-rdma \
+BUILD="--trace traces/mooncake.jsonl.gz --model mixtral-8x22b --gpu H100 --vnodes 16 --nodes 6 --tiers shared --preset write-through" \
+RATES="0.1 0.2 0.3 0.4 0.5" \
+STORAGE_NODES=4 \
+./sessions.sh nfs-rdma-h100]]></ac:plain-text-body></ac:structured-macro>
+<p><code>analyze.py sweep</code> outputs <code>runs/&lt;PREFIX&gt;-sweep.md</code>, summarizing two headline knees expressed in <strong>live sessions</strong>, <strong>GPUs</strong>, and <strong>GPUs per storage node</strong>:</p>
+<ul>
+<li><strong>Storage keeps up:</strong> Highest load where M2–M4 pass.</li>
+<li><strong>Resumes beat recompute &amp; meet latency budget:</strong> Highest load where all gates (M1–M5) pass.</li>
+</ul>

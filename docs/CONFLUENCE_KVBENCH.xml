@@ -1,9 +1,9 @@
-<h1>kvbench-v3: External KV-Cache Storage Benchmark</h1>
-<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page documents <strong>kvbench-v3</strong> as committed on <code>main</code> (base commit <code>c2fbaab</code>). Every flag, default, formula, file path, and verdict rule below was verified directly against the committed codebase (<code>kvbench/schedule.py</code>, <code>vnodes.py</code>, <code>plan.py</code>, <code>runner.py</code>, <code>score.py</code>, <code>headroom.py</code>, <code>prefill.py</code>, <code>lib.sh</code>, <code>sessions.sh</code>, <code>targets/*.env</code>, <code>cluster.env.example</code>, <code>gpuprofiles/*.json</code>).</p></ac:rich-text-body></ac:structured-macro>
+<h1>kvbench: External KV-Cache Storage Benchmark</h1>
+<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page documents <strong>kvbench</strong> as committed on <code>main</code> (base commit <code>c2fbaab</code>). Every flag, default, formula, file path, and verdict rule below was verified directly against the committed codebase (<code>kvbench/schedule.py</code>, <code>vnodes.py</code>, <code>plan.py</code>, <code>runner.py</code>, <code>score.py</code>, <code>headroom.py</code>, <code>prefill.py</code>, <code>lib.sh</code>, <code>sessions.sh</code>, <code>targets/*.env</code>, <code>cluster.env.example</code>, <code>gpuprofiles/*.json</code>).</p></ac:rich-text-body></ac:structured-macro>
 <ac:structured-macro ac:name="toc" />
 <hr />
 <h2>1. The Goal</h2>
-<p><strong>kvbench-v3</strong> measures the <strong>maximum number of concurrent LLM inference sessions</strong> (and equivalent GPU servers) that an external storage tier — <strong>local NVMe</strong>, <strong>NFS (TCP or RDMA)</strong>, or <strong>S3 (HTTP, HTTPS, or RDMA/cuObject)</strong> — can sustain as a deep KV-cache tier behind GPU HBM and host DRAM, without requiring GPUs.</p>
+<p><strong>kvbench</strong> measures the <strong>maximum number of concurrent LLM inference sessions</strong> (and equivalent GPU servers) that an external storage tier — <strong>local NVMe</strong>, <strong>NFS (TCP or RDMA)</strong>, or <strong>S3 (HTTP, HTTPS, or RDMA/cuObject)</strong> — can sustain as a deep KV-cache tier behind GPU HBM and host DRAM, without requiring GPUs.</p>
 <p>A deep storage tier earns its place in an LLM serving stack when, at a given concurrent-session load, it simultaneously satisfies five operational properties:</p>
 <ol>
 <li><strong>Beats GPU recompute (M1):</strong> Restoring parked KV-cache blocks from storage is at least <code>2.0x</code> faster than recomputing those tokens on the GPU (p5 margin).</li>
@@ -31,7 +31,7 @@
 <li><strong>Confounded measurements:</strong> Scheduler batching, CUDA graph jitter, KV-connector threading, and GPU prefill contention obscure whether a latency spike came from the serving engine or from storage.</li>
 <li><strong>Poor cross-backend reproducibility:</strong> Live closed-loop inference drifts in timing between runs, making strict apples-to-apples comparisons across local NVMe, NFSv4.2, and S3 difficult.</li>
 </ul>
-<p><strong>kvbench-v3&#x27;s answer:</strong> Simulate the upper memory hierarchy (GPU HBM + host DRAM) offline as metadata over real multi-turn traces, emit the exact deterministic storage-facing I/O stream, and replay it at real time on real storage using native C++ <code>bin/aeiou</code> from lightweight CPU clients.</p>
+<p><strong>kvbench&#x27;s answer:</strong> Simulate the upper memory hierarchy (GPU HBM + host DRAM) offline as metadata over real multi-turn traces, emit the exact deterministic storage-facing I/O stream, and replay it at real time on real storage using native C++ <code>bin/aeiou</code> from lightweight CPU clients.</p>
 <hr />
 <h2>3. How I/O Is Simulated (<code>schedule.py</code>)</h2>
 <p><code>schedule.py build</code> converts a multi-turn LLM trace into per-client storage schedules (<code>node0.jsonl</code>..<code>nodeN.jsonl</code> + <code>summary.json</code>) without touching storage.</p>
@@ -84,7 +84,7 @@ Tier 3: External Storage = Local NVMe (--tiers local), Shared NFS/S3 (--tiers sh
 <hr />
 <h2>4. How Work Is Scheduled Across Client Nodes (<code>vnodes.py</code>, <code>cluster.env</code>)</h2>
 <h3>Virtual inference nodes (<code>V</code>) vs. physical client hosts (<code>P</code>)</h3>
-<p><strong>kvbench-v3</strong> decouples the <strong>simulated GPU fleet</strong> from the <strong>physical load-generator machines</strong>:</p>
+<p><strong>kvbench</strong> decouples the <strong>simulated GPU fleet</strong> from the <strong>physical load-generator machines</strong>:</p>
 <ul>
 <li>*Virtual inference nodes (<code>--vnodes V</code>):* Each virtual node represents one GPU inference server with its own HBM LRU, DRAM LRU, and (if enabled) local NVMe LRU.</li>
 <li>*Session routing (<code>--routing</code>):* Sessions map to virtual nodes via <code>crc32(session_id) % V</code> (<code>sticky</code>, default) or a seeded random draw over <code>V</code> (<code>random</code>).</li>
@@ -177,7 +177,7 @@ Tier 3: External Storage = Local NVMe (--tiers local), Shared NFS/S3 (--tiers sh
 </tbody>
 </table>
 <h3>Client-validity rules (<code>INVALID</code>) vs. storage failure (<code>FAIL</code>)</h3>
-<p><strong>kvbench-v3</strong> strictly separates <strong>client bottlenecks</strong> from <strong>storage bottlenecks</strong>. Storage is never penalized when a load generator is saturated or misconfigured:</p>
+<p><strong>kvbench</strong> strictly separates <strong>client bottlenecks</strong> from <strong>storage bottlenecks</strong>. Storage is never penalized when a load generator is saturated or misconfigured:</p>
 <ol>
 <li>*<code>INVALID</code>* — Any validity check tripped:</li>
 <ul>
@@ -227,7 +227,7 @@ Tier 3: External Storage = Local NVMe (--tiers local), Shared NFS/S3 (--tiers sh
 <h3>Candid modeling boundaries</h3>
 <p>To interpret results accurately, teams should keep four deliberate design boundaries in mind:</p>
 <ul>
-<li><strong>Open-loop replay vs. closed-loop backpressure:</strong> <code>kvbench-v3</code> replays turns on an open-loop timeline (<code>compute</code> gaps) rather than stalling future session arrivals when storage slows down. This is intentional — open-loop replay exposes the true saturation knee cleanly via M2 lag and M3 staging drops, whereas closed-loop serving would mask storage overload as lower request rate.</li>
+<li><strong>Open-loop replay vs. closed-loop backpressure:</strong> <code>kvbench</code> replays turns on an open-loop timeline (<code>compute</code> gaps) rather than stalling future session arrivals when storage slows down. This is intentional — open-loop replay exposes the true saturation knee cleanly via M2 lag and M3 staging drops, whereas closed-loop serving would mask storage overload as lower request rate.</li>
 <li>*Single serialized write worker lane (<code>STORE_LANES = 1</code>):* Writes are intentionally serialized on one worker lane per client to eliminate cross-lane object contention that inflated S3 host dispatch lateness p99 to 12–21 ms. Multi-client deployments still achieve fleet-wide write concurrency across <code>P</code> ranks.</li>
 <li><strong>Offline LRU &amp; prefill curve abstraction:</strong> HBM/DRAM hit/miss decisions are computed offline in <code>schedule.py</code>, and GPU recompute time for M1 comes from a calibrated <code>prefillprofiles/*.json</code> curve (<code>T(n) = a + b*n + c*n^2</code> or piecewise-linear points) rather than live GPU execution. Uncalibrated curves (<code>calibrated: false</code>) keep M1 <code>unscored</code> by design.</li>
 <li><strong>Speedup compression caution:</strong> Replaying with <code>--speedup &gt; 1</code> compresses inter-turn gaps and can cause reads to overtake in-flight writes (tripping M4). All scored concurrent-session ladders must run at <code>--speedup 1</code>.</li>

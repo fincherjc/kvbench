@@ -1,4 +1,4 @@
-"""Default simulated DRAM per node: min(2 x GPU KV pool, host DRAM x GPUs per node / 8).
+"""Default simulated DRAM per node: min(2 x GPU KV pool, 75% of host DRAM x GPUs per node / 8).
 
 --dram-kv-gib is the only DRAM override; there is no multiplier or host-DRAM fraction flag, and
 the profiles carry no fixed dram_kv_gib_per_8gpu."""
@@ -22,6 +22,7 @@ BASE = ["--trace", str(MINI), "--prefill-tps", "200000", "--decode-tps", "2000",
 REMOVED_FLAGS = ["--client-ram-gib", "--dram-alpha", "--dram-hbm-mult", "--dram-round-pow2", "--no-dram-round-pow2",
                  "--dram-kv-mult"]
 # platform -> host DRAM GiB per 8 GPUs
+USABLE = 0.75   # HOST_DRAM_USABLE_FRAC: simulated DRAM KV is capped at 75% of physical host DRAM
 EXPECTED = {
     "A100-40": 1024, "A100-80": 2048,
     "H100": 2048, "H100-NVL": 2048, "H200": 2048,
@@ -34,7 +35,7 @@ EXPECTED = {
 def expect_dram(gpu, model, tp="8", gpus=None, hbm_override=None):
     gpus = float(gpus or tp)
     hbm = hbm_override if hbm_override is not None else node_kv_capacity(gpu, model, int(tp), gpus)["hbm_kv_gib"]
-    return round(min(2.0 * hbm, EXPECTED[gpu] * gpus / 8.0), 3)
+    return round(min(2.0 * hbm, USABLE * EXPECTED[gpu] * gpus / 8.0), 3)
 
 
 def build(tmp, name, *extra):
@@ -77,7 +78,7 @@ class TestDramDefault(unittest.TestCase):
         vn = ["--vnodes", "4"] if vnodes else []
         return build(self.tmp, f"d{self.n}", "--gpu", gpu, "--model", model, "--tp", tp, *vn, *extra)
 
-    def test_default_is_2x_gpu_kv_pool_clipped_at_host_dram(self):
+    def test_default_is_2x_gpu_kv_pool_clipped_at_75pct_host_dram(self):
         clipped = unclipped = 0
         for gpu in EXPECTED:
             for model in ("tiny-test", "mistral-small-24b"):
@@ -86,10 +87,14 @@ class TestDramDefault(unittest.TestCase):
                     t = s["topology"]
                     want = expect_dram(gpu, model)
                     hbm = node_kv_capacity(gpu, model, 8, 8)["hbm_kv_gib"]
-                    clipped += 2 * hbm > EXPECTED[gpu]
-                    unclipped += 2 * hbm <= EXPECTED[gpu]
+                    clipped += 2 * hbm > USABLE * EXPECTED[gpu]
+                    unclipped += 2 * hbm <= USABLE * EXPECTED[gpu]
                     self.assertAlmostEqual(t["dram_kv_gib_per_vnode"], want, places=2)
                     self.assertLessEqual(t["dram_kv_gib_per_vnode"], t["host_dram_gib_per_vnode"])
+                    self.assertEqual(t["host_dram_usable_frac"], USABLE)
+                    self.assertAlmostEqual(t["usable_host_dram_gib_per_vnode"], USABLE * t["host_dram_gib_per_vnode"], places=2)
+                    self.assertLessEqual(t["dram_kv_gib_per_vnode"], t["usable_host_dram_gib_per_vnode"])
+                    self.assertIn("75% of host DRAM", t["dram_source"])
                     self.assertAlmostEqual(meta["dram_kv_gib"], want, places=1)
                     self.assertNotIn("dram_kv_mult", t)
                     self.assertNotIn("kv_dram_fraction", t)
@@ -105,15 +110,44 @@ class TestDramDefault(unittest.TestCase):
         # H100 mixtral-8x22b: GPU KV pool 289.37 GiB -> 578.7 GiB (below 2048 GiB host DRAM)
         s, _, _, _ = self.dram("H100", "mixtral-8x22b")
         self.assertAlmostEqual(s["topology"]["dram_kv_gib_per_vnode"], 578.7, delta=0.2)
-        # B200 mixtral-8x22b: 2 x 975.77 = 1951.5 GiB, within the 2048 GiB DGX B200 host DRAM
+        # B200 mixtral-8x22b: 2 x 975.77 = 1951.5 GiB exceeds 75% of 2048 GiB host DRAM -> clipped at 1536
         s, _, _, _ = self.dram("B200", "mixtral-8x22b")
-        self.assertAlmostEqual(s["topology"]["dram_kv_gib_per_vnode"], 1951.5, delta=0.2)
-        # MI300X mixtral: 2 x 1058 GiB exceeds 2048 GiB host DRAM -> clipped at 2048
+        self.assertEqual(s["topology"]["dram_kv_gib_per_vnode"], 1536.0)
+        # MI300X mixtral: 2 x 1058 GiB exceeds 2048 GiB host DRAM -> clipped at 75% = 1536
         s, _, _, _ = self.dram("MI300X", "mixtral-8x22b")
-        self.assertEqual(s["topology"]["dram_kv_gib_per_vnode"], 2048.0)
+        self.assertEqual(s["topology"]["dram_kv_gib_per_vnode"], 1536.0)
+
+    def test_clips_at_75pct_of_host_dram_on_large_hbm_profiles(self):
+        # 8xH200 / 8xB200: 2048 GiB host DRAM -> usable cap 0.75 x 2048 = 1536 GiB (not 2048)
+        for gpu, model in (("H200", "dense-320k"), ("H200", "mistral-small-24b"), ("H200", "gpt-oss-120b"),
+                           ("B200", "mixtral-8x22b"), ("B200", "dense-320k")):
+            with self.subTest(gpu=gpu, model=model):
+                s, meta, _, _ = self.dram(gpu, model)
+                t = s["topology"]
+                hbm = node_kv_capacity(gpu, model, 8, 8)["hbm_kv_gib"]
+                self.assertGreater(2 * hbm, 1536.0)
+                self.assertEqual(t["host_dram_gib_per_vnode"], 2048.0)
+                self.assertEqual(t["usable_host_dram_gib_per_vnode"], 1536.0)
+                self.assertEqual(t["dram_kv_gib_per_vnode"], 1536.0)
+                self.assertAlmostEqual(meta["dram_kv_gib"], 1536.0, places=1)
+                self.assertIn("clipped at 75% of host DRAM", t["dram_source"])
+                self.assertIn("1536.000 GiB", t["dram_source"])
+        # H100 mixtral-8x22b TP8: 2 x 289.37 = 578.74 GiB stays unclipped at 2 x HBM KV
+        s, _, _, _ = self.dram("H100", "mixtral-8x22b")
+        t = s["topology"]
+        self.assertAlmostEqual(t["dram_kv_gib_per_vnode"],
+                               round(2 * node_kv_capacity("H100", "mixtral-8x22b", 8, 8)["hbm_kv_gib"], 3), places=2)
+        self.assertAlmostEqual(t["dram_kv_gib_per_vnode"], 578.74, places=2)
+        self.assertNotIn("clipped", t["dram_source"])
+        # H200 mixtral-8x22b TP8: 2 x 707.77 = 1415.54 GiB is also below the 1536 GiB cap
+        s, _, _, _ = self.dram("H200", "mixtral-8x22b")
+        self.assertAlmostEqual(s["topology"]["dram_kv_gib_per_vnode"], 1415.54, delta=0.01)
+        # the explicit override is not clipped
+        s, _, _, _ = self.dram("B200", "mixtral-8x22b", "--dram-kv-gib", "1900")
+        self.assertEqual(s["topology"]["dram_kv_gib_per_vnode"], 1900.0)
 
     def test_scales_with_gpus_per_vnode(self):
-        # TP2 = 2 GPUs: host DRAM 2048 x 2/8 = 512; DRAM = min(2 x pool of a 2-GPU node, 512)
+        # TP2 = 2 GPUs: host DRAM 2048 x 2/8 = 512; DRAM = min(2 x pool of a 2-GPU node, 75% x 512 = 384)
         s, _, _, _ = self.dram("H100", "tiny-test", tp="2")
         t = s["topology"]
         self.assertEqual(t["host_dram_gib_per_vnode"], 512.0)

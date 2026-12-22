@@ -66,8 +66,9 @@ Both promote shared hits into local. `--layer-groups N` splits each chunk into N
 
 The simulation runs over V virtual inference nodes (`--vnodes`), one GPU server each, independent
 of how many physical client hosts run the I/O. Simulated DRAM per virtual node defaults to
-the SGLang standard of 2× the GPU KV pool, clipped at the platform's physical host DRAM:
-`min(2 × GPU KV pool, host_dram_gib_per_8gpu × GPUs per node / 8)`. The GPU KV pool is the node's
+the SGLang standard of 2× the GPU KV pool, clipped conservatively at 75% of the platform's
+physical host DRAM:
+`min(2 × GPU KV pool, 0.75 × host_dram_gib_per_8gpu × GPUs per node / 8)`. The GPU KV pool is the node's
 simulated HBM KV (HBM − weights − runtime reserve). Each profile stores the reference host DRAM of
 that platform's 8-GPU server: 2,048 GiB on A100-80, H100, H100-NVL, H200, B200, B300 and MI300X;
 1,920 GiB on GB200; 1,024 GiB on A100-40 and MI250X; 3,840 GiB on GH200; 2,560 GiB on MI325X;

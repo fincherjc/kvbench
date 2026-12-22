@@ -353,8 +353,8 @@ class TestVirtualNodes(Fixtures):
         meta, _, _ = read_sched(out)
         hbm = node_kv_capacity("H100", "tiny-test", 2, 2)["hbm_kv_gib"]
         self.assertAlmostEqual(meta["hbm_kv_gib"], round(hbm, 1))
-        # default: min(2 x GPU KV pool, H100 host DRAM 2048 x 2/8 GPUs per virtual node)
-        self.assertAlmostEqual(meta["topology"]["dram_kv_gib_per_vnode"], round(min(2 * hbm, 512.0), 3), places=3)
+        # default: min(2 x GPU KV pool, 75% of H100 host DRAM 2048 x 2/8 GPUs per virtual node)
+        self.assertAlmostEqual(meta["topology"]["dram_kv_gib_per_vnode"], round(min(2 * hbm, 0.75 * 512.0), 3), places=3)
 
     def test_default_physical_hosts_is_one(self):
         out = self.tmp / "one"
@@ -380,9 +380,12 @@ class TestTopologyHelpers(unittest.TestCase):
         dram = vnodes.default_dram_kv(8, {"name": "H100", "host_dram_gib_per_8gpu": 2048}, 289.37)
         self.assertEqual(dram["dram_kv_gib_per_vnode"], 578.74)
         self.assertEqual(vnodes.default_dram_kv(2, {"host_dram_gib_per_8gpu": 2048}, 137.81)["dram_kv_gib_per_vnode"], 275.62)
-        # clipped at the platform's physical host DRAM
-        self.assertEqual(vnodes.default_dram_kv(8, {"host_dram_gib_per_8gpu": 2048}, 1500)["dram_kv_gib_per_vnode"], 2048.0)
-        self.assertEqual(vnodes.default_dram_kv(2, {"host_dram_gib_per_8gpu": 2048}, 400)["dram_kv_gib_per_vnode"], 512.0)
+        # clipped at 75% of the platform's physical host DRAM
+        self.assertEqual(vnodes.HOST_DRAM_USABLE_FRAC, 0.75)
+        self.assertEqual(vnodes.default_dram_kv(8, {"host_dram_gib_per_8gpu": 2048}, 1500)["dram_kv_gib_per_vnode"], 1536.0)
+        self.assertEqual(vnodes.default_dram_kv(2, {"host_dram_gib_per_8gpu": 2048}, 400)["dram_kv_gib_per_vnode"], 384.0)
+        self.assertEqual(dram["host_dram_usable_frac"], 0.75)
+        self.assertEqual(dram["usable_host_dram_gib_per_vnode"], 1536.0)
         t = vnodes.topology(8, 8, 289.37, dram)
         self.assertEqual(t["vnode_to_host"], list(range(8)))
         self.assertEqual(vnodes.topology(8, 2, 289.37, dram)["vnode_to_host"], [0, 1, 0, 1, 0, 1, 0, 1])

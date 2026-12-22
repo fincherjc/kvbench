@@ -30,8 +30,9 @@ trace -> schedule.py (node*.jsonl + summary.json)
       -> analyze.py / score.py / report.py (M1-M5, INVALID vs FAIL, MLPerf-style headline metrics)
 ```
 
-Simulated DRAM per node defaults to the SGLang standard of 2x the GPU KV pool, clipped at the
-platform's physical host DRAM: `min(2 x GPU KV pool, host_dram_gib_per_8gpu x GPUs per node / 8)`
+Simulated DRAM per node defaults to the SGLang standard of 2x the GPU KV pool, clipped
+conservatively at 75% of the platform's physical host DRAM:
+`min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)`
 (see `gpuprofiles/README.md`). `--dram-kv-gib` is the only override.
 Simulated DRAM is metadata only and never depends on physical client RAM.
 

@@ -4,7 +4,7 @@ Status: implemented. aeiou is the only workload driver. The legacy Python I/O pa
 backends.py, curve.py, rdma_check.py, aeiou_exec.py, the boto3 target) has been removed.
 The design follows the four pillars Jordan set, with the decisions he locked in:
 1. The workload is fixed; benchmark clients are executors only. V virtual inference nodes are decoupled from P physical client hosts.
-2. Simulated DRAM per node = min(2 x GPU KV pool, the platform's host DRAM `host_dram_gib_per_8gpu` scaled by GPUs per node / 8), the SGLang 2x KV pool standard (see section 3). --dram-kv-gib is the only override.
+2. Simulated DRAM per node = min(2 x GPU KV pool, 75% of the platform's host DRAM `host_dram_gib_per_8gpu` scaled by GPUs per node / 8), the SGLang 2x KV pool standard (see section 3). --dram-kv-gib is the only override.
 3. kvbench compiles execution plans that aeiou runs. Classifying write drops as FAIL lives in kvbench's scorer, so the upstream aeiou PR stays focused on S3 and S3/RDMA.
 4. kvbench stays standalone for now, with no dependency on mlpstorage. The mlcommons/storage drop-in adapter comes later and plugs in through the interfaces below.
 
@@ -55,7 +55,8 @@ Definitions:
 
 Default DRAM (the same rule in legacy mode):
 - host DRAM per virtual node = host_dram_gib_per_8gpu (GPU profile) x GPUs per node / 8.
-- DRAM per node = min(2 x GPU KV pool, host DRAM per virtual node), the SGLang 2x KV pool standard.
+- usable host DRAM per virtual node = 0.75 x host DRAM per virtual node (conservative cap; leaves RAM for the OS, runtime and I/O buffers).
+- DRAM per node = min(2 x GPU KV pool, usable host DRAM per virtual node), the SGLang 2x KV pool standard clipped at 75% of host DRAM.
 - Host DRAM per 8-GPU node: 2048 GiB on A100-80, H100, H100-NVL, H200, B200, B300, MI300X; 1920 GiB on GB200;
   1024 GiB on A100-40 and MI250X; 3840 GiB on GH200; 2560 GiB on MI325X; 3072 GiB on MI350X/MI355X.
 

@@ -1,6 +1,6 @@
 # Lab Validation Runbook (6-UVM Cluster)
 
-This runbook covers end-to-end validation of standalone `kvbench-v3` (with the integrated `aeiou` Rust execution engine, `--object-direct-put`, and optional `--features cuobj` S3/RDMA transport) on a 6-UVM Ubuntu 26.04 lab cluster across POSIX/NVMe, NFS-RDMA, S3 (TCP), and S3/RDMA (`cuobj`).
+This runbook covers end-to-end validation of standalone `kvbench` (with the integrated `aeiou` Rust execution engine, `--object-direct-put`, and optional `--features cuobj` S3/RDMA transport) on a 6-UVM Ubuntu 26.04 lab cluster across POSIX/NVMe, NFS-RDMA, S3 (TCP), and S3/RDMA (`cuobj`).
 
 ---
 
@@ -71,7 +71,7 @@ Inspect `ceiling.json` and `headroom_node0.json`: confirm `headroom_passed: true
 
 ## 3. Building Client-Shape-Invariant Schedules
 
-Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to the SGLang standard of 2x the GPU KV pool, clipped at the platform's physical host DRAM: `min(2 x GPU KV pool, host_dram_gib_per_8gpu x GPUs per node / 8)`. `--dram-kv-gib` overrides it. It is metadata only and never depends on physical client RAM, so the client shape never changes the simulated cache. `--nodes P` sets how many physical clients execute the V virtual nodes:
+Build a schedule from any supported inference trace (`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM per virtual node defaults to the SGLang standard of 2x the GPU KV pool, clipped conservatively at 75% of the platform's physical host DRAM: `min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)` (for example 1,536 GiB on an 8-GPU server with 2,048 GiB host DRAM). `--dram-kv-gib` overrides it. It is metadata only and never depends on physical client RAM, so the client shape never changes the simulated cache. `--nodes P` sets how many physical clients execute the V virtual nodes:
 
 ```bash
 # Example A: 2 physical clients, V=6 virtual nodes, default DRAM

@@ -47,8 +47,9 @@
 <ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[Tier 1: GPU HBM KV   = (hbm_per_gpu_gib - weights_per_gpu - runtime_reserve_per_gpu_gib) x gpus_per_vnode
                        (override: --hbm-kv-gib)
 
-Tier 2: Host DRAM KV = min(2 x GPU KV pool, host_dram_gib_per_8gpu x gpus_per_vnode / 8)
-                       (SGLang HiCache 2x KV pool standard, clipped to physical server host DRAM;
+Tier 2: Host DRAM KV = min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x gpus_per_vnode / 8)
+                       (SGLang HiCache 2x KV pool standard, clipped at 75% of physical server
+                        host DRAM, e.g. 1536 GiB of 2048 GiB on an 8-GPU H100/H200/B200 server;
                         override: --dram-kv-gib)
 
 Tier 3: External Storage = Local NVMe (--tiers local), Shared NFS/S3 (--tiers shared), or Both (--tiers both)
@@ -250,7 +251,7 @@ Tier 3: External Storage = Local NVMe (--tiers local), Shared NFS/S3 (--tiers sh
 <tr><td><code>--nodes</code></td><td><code>6</code> (or <code>1</code> with <code>--vnodes</code>)</td><td>Physical client hosts <code>P</code> (must equal length of <code>HOSTS</code> in <code>cluster.env</code>)</td></tr>
 <tr><td><code>--placement</code></td><td><code>mod</code></td><td>Virtual node -&gt; physical host map: <code>mod</code> (<code>v % P</code>) or <code>V</code> comma-separated host indices</td></tr>
 <tr><td><code>--hbm-kv-gib</code></td><td>from GPU profile</td><td>HBM KV capacity per virtual node</td></tr>
-<tr><td><code>--dram-kv-gib</code></td><td><code>min(2 x GPU KV pool, host_dram_gib_per_8gpu x gpus_per_vnode / 8)</code></td><td>Explicit host DRAM KV capacity per virtual node</td></tr>
+<tr><td><code>--dram-kv-gib</code></td><td><code>min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x gpus_per_vnode / 8)</code></td><td>Explicit host DRAM KV capacity per virtual node</td></tr>
 <tr><td><code>--tiers</code></td><td><code>shared</code></td><td><code>local</code>, <code>shared</code>, or <code>both</code></td></tr>
 <tr><td><code>--local-cap-gib</code></td><td>none</td><td>Local tier capacity per GPU server (required for <code>local</code> or <code>both</code>)</td></tr>
 <tr><td><code>--shared-cap-gib</code> (<code>--store-cap-gib</code>)</td><td><code>0</code> (unlimited)</td><td>Shared tier capacity; evictions emit <code>DELETE</code> ops</td></tr>

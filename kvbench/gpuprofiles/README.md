@@ -3,7 +3,7 @@
 One JSON file per GPU, used by `schedule.py build --gpu NAME` to size the simulated KV caches:
 
     HBM KV per node  = (hbm_per_gpu_gib - weights per GPU - runtime_reserve_per_gpu_gib) x GPUs per node
-    DRAM KV per node = min(2 x HBM KV per node, host_dram_gib_per_8gpu x GPUs per node / 8)
+    DRAM KV per node = min(2 x HBM KV per node, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)
                        (SGLang 2x KV pool standard; --dram-kv-gib overrides; it is the only DRAM override)
 
 | Field | Meaning |
@@ -15,8 +15,8 @@ One JSON file per GPU, used by `schedule.py build --gpu NAME` to size the simula
 | `aliases` | other names accepted by `--gpu` |
 
 The default simulated DRAM follows the SGLang standard of 2x the GPU KV pool (the node's HBM KV),
-clipped at the platform's reference host DRAM scaled by GPUs per node / 8, so the simulated tier
-never exceeds the RAM the server physically has. It depends on the GPU, the model and TP.
+clipped at 75% of the platform's reference host DRAM scaled by GPUs per node / 8, so the simulated tier
+never exceeds the RAM the server can realistically give to KV cache. It depends on the GPU, the model and TP.
 
 | GPU | HBM GiB/GPU | host DRAM GiB / 8 GPU | host DRAM reference |
 |---|---|---|---|

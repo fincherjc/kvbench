@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 3 & 4 E2E validation tests for standalone kvbench-v3 + aeiou.
+"""Phase 3 & 4 E2E validation tests for standalone kvbench + aeiou.
 
 Run both Phase 1 and Phase 3/4 tests:
   cd kvbench && python3 -m unittest discover -s tests -p 'test_phase*.py' -v

@@ -1,4 +1,4 @@
-# kvbench v3
+# kvbench
 
 Benchmarks storage as a KV-cache tier for LLM inference, without GPUs. `aeiou` is the only
 workload driver: kvbench turns an inference trace into a schedule, compiles that schedule into an
@@ -15,9 +15,14 @@ tier, a shared tier (S3 or NFS, over TCP or RDMA), or both. kvbench is Python 3 
 cp cluster.env.example cluster.env && vi cluster.env
 ./deploy.sh && ./deploy.sh --rdma          # --rdma only for S3-over-RDMA lab hosts
 ./curves.sh s3-rdma s3r                    # storage curve (aeiou ceiling probes)
-BUILD="--trace T.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 8 --duration-s 3600 \
+source cluster.env; P=${#HOSTS[@]}      # P = physical client hosts, any P >= 1
+BUILD="--trace T.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 8 --nodes $P --duration-s 3600 \
   --tiers shared" RATES="0.1 0.2 0.3" SHARED_TARGET=s3-rdma ./sessions.sh s3r
 ```
+
+Any P >= 1 physical client hosts can drive any V virtual nodes (`--vnodes`) without changing
+the simulated workload (shape invariance); `--nodes P` must equal the number of `HOSTS`, and
+`HOSTS[0]` is the controller and fleet rank 0.
 
 Self-test on one machine: `./tests/test_e2e.sh`
 

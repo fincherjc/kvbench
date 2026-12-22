@@ -2,7 +2,7 @@
 
 Status: implemented. aeiou is the only workload driver. The legacy Python I/O path (replay.py,
 backends.py, curve.py, rdma_check.py, aeiou_exec.py, the boto3 target) has been removed.
-The design follows the four pillars Jordan set, with the decisions he locked in:
+The design follows four pillars:
 1. The workload is fixed; benchmark clients are executors only. V virtual inference nodes are decoupled from P physical client hosts.
 2. Simulated DRAM per node = min(2 x GPU KV pool, 75% of the platform's host DRAM `host_dram_gib_per_8gpu` scaled by GPUs per node / 8), the SGLang 2x KV pool standard (see section 3). --dram-kv-gib is the only override.
 3. kvbench compiles execution plans that aeiou runs. Classifying write drops as FAIL lives in kvbench's scorer, so the upstream aeiou PR stays focused on S3 and S3/RDMA.
@@ -21,7 +21,7 @@ The design follows the four pillars Jordan set, with the decisions he locked in:
       -> report           kvbench report (standalone)
 
 Boundary for the later mlcommons/storage adapter (not built, no imports):
-- Inputs: the MLPerf invocation (mlpstorage <closed|open|whatif> kvcache run|datasize), its flags (--cache-dir, --results-dir, --hosts, --num-processes, --npernode, --systemname, ...) and the CLOSED locks (seed 42, 3 trials, 90 s between options). The adapter translates these into kvbench standalone arguments: trace, V, client RAM list, backend target.
+- Inputs: the MLPerf invocation (mlpstorage <closed|open|whatif> kvcache run|datasize), its flags (--cache-dir, --results-dir, --hosts, --num-processes, --npernode, --systemname, ...) and the CLOSED locks (seed 42, 3 trials, 90 s between options). The adapter translates these into kvbench standalone arguments: trace, V, P, backend target.
 - Outputs: the MLPerf result tree option_O/trial_T/rank_N/kvcache_results_*.json, plus summary.json and metadata.json, with the existing headline fields (aggregate read/write bandwidth, device read/write p95, storage throughput). kvbench adds verdict, gates, topology and fingerprints as extra fields.
 - The adapter only translates and packages. Workload definition, execution, scoring and verdicts stay in kvbench, so standalone and MLPerf runs score identically.
 
@@ -84,7 +84,7 @@ Outputs in virtual-node mode:
 
 Tested: P=2 vs P=8 physical clients (and an explicit 4-host placement) with V=8. The streams and fingerprints match for shared, local, both, write-through, evict-chain, random routing and rate mode.
 
-Local-tier keys: plan.py names local objects v<vnode>_b<block>_s<shard>, so virtual nodes colocated on one host never share local objects. Shared-tier objects are b<block>_s<shard>. Tested in test_05_plan_vnode_local_key_isolation, and shape invariance is tested end to end through bin/aeiou (2 x 512 GiB vs 8 x 128 GiB).
+Local-tier keys: plan.py names local objects v<vnode>_b<block>_s<shard>, so virtual nodes colocated on one host never share local objects. Shared-tier objects are b<block>_s<shard>. Tested in test_05_plan_vnode_local_key_isolation, and shape invariance is tested end to end through bin/aeiou (illustrative P=2 vs P=8 physical clients).
 
 ## 3a. Execution plan and scoring from aeiou
 
@@ -95,14 +95,16 @@ plan.py builds one aeiou actor whose timeline has one lane per role:
 Writes and deletes stay on one lane each. One lane per session for both reads and writes pushed aeiou's host lateness p99 past its 10 ms validity limit on S3 (12-21 ms on the MinIO test); sharding reads and writes per session gave 3-8 ms at 3-8 shards. Sharding only the reads keeps p99 near 0.01 ms and lets reads of different shards overlap (aeiou's answers file shows up to 3 read-side ops in flight with 4 read lanes, and never more than 1 with one read lane).
 The timeline runs with order "run" so a GET that finds no object does not continue with a read on the failed handle. A seed object is written first to work around an aeiou 0.9 bug where an early ENOENT arrives before the order log exists.
 
-runner.py runs the AST, samples headroom, checks that results and data are on different filesystems, and writes telemetry.json.
+runner.py runs the AST, samples headroom, checks that results and data are on different filesystems, and writes telemetry.json. POSIX targets with FS_DIRECT=1 (all shipped POSIX targets) make runner.py pass --cache direct, so every POSIX open uses O_DIRECT. runner.py always passes --on-certain-failure continue, so aeiou counts staging would-be drops over the whole replay instead of stopping at the first one.
+
+Multiple physical clients (lib.sh run_all, HOSTS > 1): every host compiles all P client slices and merges them with plan.py fleet into one fleet abstract; each host runs bin/aeiou as rank i with --ranks P --rank i --coordinator HOST:PORT, with the coordinator on HOSTS[0] (KVBENCH_COORDINATOR / KVBENCH_COORD_PORT override). aeiou lets only rank 0 prepare (--clean-namespaces) the namespace roots, so shared tiers are not wiped by other ranks; each client empties its own local tier beforehand (runner.py clean --tier local); --read-only passes --no-clean. Rank 0 reads its own metrics from this_host in the merged report.json, other ranks from rank-<R>.report.json. With one host, no fleet flags are passed.
 
 score.py, from telemetry only:
 - M1: p5 of recompute_ms / hydration_ms over warm turns fetching >= 8192 tokens; recompute comes from the prefill curve stored in the plan. Fewer than 100 such turns: UNSCORED.
 - M5: p95 hydration of warm turns fetching 8k-64k tokens <= 1000 ms.
 - M4: planned GETs minus reads aeiou completed, over planned GETs <= 1%. A GET whose open finds no object is never read. Per turn, runner.py matches planned GET opens to aeiou's answers file (order/*.answers: path XXH3-64, issued/done time, op kind, present flag) by path and order, and score.py reports turns with misses, their fraction, and the worst turn.
-- M2: timeline lag against elapsed time, keep-up >= 0.95.
-- M3: staging would-be drops <= 1%.
+- M2: 1 - aeiou timeline lag p99 / elapsed time, keep-up >= 0.95 (worst client); a missing lag p99 on a replay client makes the run INVALID.
+- M3: aeiou staging would-be drops / (writes + drops) <= 1%; staging overflow on a healthy client is FAIL, and a plan with writes but no staging telemetry is INVALID.
 - INVALID: headroom gate tripped, fs_separation failed, or aeiou invalidated the run for host lateness. FAIL: a storage gate missed while the client was healthy.
 
 ## 4. Keeping clients from becoming an artificial bottleneck
@@ -114,17 +116,17 @@ Execution:
 - Telemetry: fixed-bucket latency histograms plus a compact binary per-op log written off the I/O path, not per-object CSV.
 - Horizontal scaling without changing the workload: because of shape invariance, adding client hosts, NICs or CPUs adds headroom only.
 
-Headroom gates, per host, per second. The proposed defaults:
+Headroom gates, per host (implemented in headroom.py):
 - client CPU < 70%;
 - NIC throughput < 80% of line rate;
-- dispatch lateness p99 within budget (aeiou's 10 ms default);
+- client dispatch lateness fraction <= 1% and p95 <= 50 ms (aeiou's own host lateness p99 limit of 10 ms is checked separately);
 - client-side in-flight caps and buffer pools not exhausted;
 - no swapping.
 
 A pre-run client ceiling test (kvbench ceiling mode against a fast target) must show each host can exceed the planned peak.
 
 Verdicts:
-1. INVALID if the run cannot be trusted: a headroom gate tripped; dispatch lateness over budget while clients were busy; clock skew or start-sync failure; results not on a separate filesystem from the data; configuration or trace/plan hash mismatch; client-side errors.
+1. INVALID if the run cannot be trusted: a client headroom gate tripped (CPU p95, NIC p95, dispatch lateness fraction or p95, swap, buffer exhaustion); aeiou host dispatch lateness p99 over its 10 ms limit; results not on a separate filesystem from the POSIX data (fs_separation); aeiou timeline lag p99 missing on a replay client; staging telemetry missing on a plan with writes. kvbench does not currently measure clock skew or compare config/trace hashes.
 2. FAIL if storage did not hold up: write drops or staging overflow (M3); missing objects on read-after-write (M4); reads not keeping up or abandoned (M2); resume latency over budget (M5); recompute margin too small (M1); storage errors.
 3. PASS otherwise. UNSCORED if there are too few qualifying turns.
 

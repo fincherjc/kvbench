@@ -1,7 +1,7 @@
 {
   "name": "B300",
   "vendor": "NVIDIA",
-  "note": "NVIDIA B300 288 GiB HBM3e (Blackwell Ultra)",
+  "note": "NVIDIA B300 288 GB published figure (DGX B300: 8 x 288 GB). HGX B300 components page lists 288GB HBM3e. Stored in hbm_per_gpu_gib.",
   "hbm_per_gpu_gib": 288.0,
   "memory": "HBM3e",
   "runtime_reserve_per_gpu_gib": 80.0,

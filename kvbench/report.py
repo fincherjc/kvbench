@@ -47,7 +47,7 @@ def run_report(res, name=None):
         rows.append([k, label, _f(val), v["status"]])
     L += [_table(["Gate", "Meaning", "Value", "Status"], rows), ""]
     m = res["mlperf_metrics"]
-    L += ["## MLPerf-compatible headline metrics", "", _table(["Metric", "Value"], [[k, _f(v)] for k, v in m.items()]), ""]
+    L += ["## Headline metrics", "", _table(["Metric", "Value"], [[k, _f(v)] for k, v in m.items()]), ""]
     au = res.get("audit")
     if au:
         L += ["## Audit", "", f"Audit hashes: **{au['status']}** across {au['clients']} client(s).", ""]

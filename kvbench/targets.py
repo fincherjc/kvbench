@@ -42,7 +42,11 @@ def parse(p: str) -> dict:
             continue
         k, v = line.split("=", 1)
         v = " ".join(shlex.split(v, comments=True)) if v.strip() else ""
-        out[k.strip()] = os.path.expandvars(v)
+        expanded = os.path.expandvars(v)
+        # An unset variable must not become a literal endpoint such as "${S3_RDMA_ENDPOINT}".
+        if "${" in expanded:
+            expanded = ""
+        out[k.strip()] = expanded
     return out
 
 
@@ -61,7 +65,7 @@ def load(name: str) -> dict:
 def describe(cfg: dict) -> dict:
     """What to record in run metadata (no secrets)."""
     keys = ("TARGET", "BACKEND", "S3_ENDPOINT", "S3_RDMA_ENDPOINT", "S3_BUCKET", "FS_ROOT", "FS_DIRECT",
-            "FS_SYNC", "MOUNT_SRC", "MOUNT_OPTS", "MOUNT_FSTYPE", "CUFILE_ENV_PATH_JSON", "TIER_KIND")
+            "FS_SYNC", "MOUNT_SRC", "MOUNT_OPTS", "MOUNT_FSTYPE", "CUOBJ_ENV_PATH_JSON", "TIER_KIND")
     return {k: cfg.get(k) for k in keys if cfg.get(k)}
 
 

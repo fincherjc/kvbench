@@ -1,8 +1,12 @@
 # Lab Validation Runbook (P client hosts, any P >= 1)
 
 This runbook validates standalone kvbench end to end on a lab cluster of `P >= 1` client hosts
-(UVMs; `kvbench/setup.sh` targets Ubuntu 24.04 LTS and warns on other versions). It covers local
-NVMe, NFS over RDMA and TCP, S3 over TCP, and S3 over RDMA. kvbench drives storage only through
+(UVMs: Ubuntu virtual machines; `kvbench/setup.sh` targets Ubuntu 24.04 LTS and warns on other
+versions). Ubuntu 24.04 LTS standard security maintenance runs through May 2029
+([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)). It covers local NVMe
+(non-volatile memory express), NFS (Network File System) over RDMA (remote direct memory access)
+and TCP (Transmission Control Protocol), S3 (S3-compatible object API) over TCP, and S3 over RDMA.
+POSIX names the local-file interface; `O_DIRECT` is the open flag that bypasses the page cache. kvbench drives storage only through
 the aeiou binary, which is built with the aeiou patches in `third_party/aeiou-pr/`: S3 timeline
 execution, `--object-direct-put`, and the optional `--features cuobj` S3/RDMA transport.
 
@@ -17,38 +21,49 @@ default coordinator). Examples below that name a specific P are illustrative onl
 
 ## 1. Prerequisites and building aeiou
 
+Clone `https://github.com/fincherjc/kvbench.git` and work from that repository root.
+`git clone` checks out the default branch, `main`. If the revision you are reading is not on
+`main` yet, check out that branch or commit before continuing.
 On the build host (or each client host):
 
-1. Make sure Rust (`cargo`), `cc`/`ar` and `git` are installed.
+1. Install the aeiou build tools listed in [../README.md](../README.md): rustup, Rust 1.99.1,
+   `nightly-2026-10-15` with `rust-src`, `bpf-linker` v0.12.0 on `PATH`, `zstd`, `cc`/`ar`,
+   and `git`. Also install `jq` for the fingerprint comparison in section 3. The build needs
+   network access to clone aeiou.
 2. Build `aeiou` with the patch series in `third_party/aeiou-pr/`. Add `--cuobj` to enable the
    optional `cuobj` feature for S3/RDMA:
 
 ```bash
 cd <repository root>  # the kvbench repository (holds README.md, kvbench/, scripts/, docs/)
-./scripts/build_aeiou.sh            # default build: POSIX and S3 over TCP/TLS
+./scripts/build_aeiou.sh            # default build: POSIX and S3 over TCP/TLS (Transport Layer Security)
 ./scripts/build_aeiou.sh --cuobj    # plus --s3 rdma (NVIDIA cuObject)
 ./bin/aeiou --version
 ```
 
 Commands in sections 2-5 are written from the repository root unless noted. The script clones
-aeiou at base commit `fb85f5a6` into `AEIOU_DIR` (default `/workspace/aeiou`) if it is absent,
-applies the patches, builds `runner/target/release/aeiou` and links (or with `--copy`, copies) it
-to `bin/aeiou`.
+aeiou from [https://github.com/FileSystemGuy/aeiou](https://github.com/FileSystemGuy/aeiou) at
+base commit [`fb85f5a6`](https://github.com/FileSystemGuy/aeiou/commit/fb85f5a6) into
+`AEIOU_DIR` (default `<repository root>/.aeiou-src`) if it is absent, applies the patches,
+builds `runner/target/release/aeiou` and links (or with `--copy`, copies) it to `bin/aeiou`.
+Use `--copy` before `kvbench/deploy.sh`, so remote hosts receive a real binary.
 
 - `--features cuobj` compiles a thin C shim (`csrc/cuobj_shim.c`) that loads
-  `libcuobjclient.so.1` at run time with `dlopen`/`dlsym`, so there is no compile-time CUDA
+  `libcuobjclient.so.1` at run time with `dlopen`/`dlsym`, so there is no compile-time CUDA (Compute Unified Device Architecture)
   dependency. Without this feature, aeiou rejects `--s3 rdma`.
 - Check the RDMA / cuObject environment on each client UVM:
 
 ```bash
 ibv_devinfo | grep -E "hca_id|state|link_layer"     # an RDMA device must be visible
-export CUFILE_ENV_PATH_JSON=$PWD/kvbench/cuobj.json    # from the repository root
+export CUOBJ_ENV_PATH_JSON=$PWD/kvbench/cuobj.json    # from the repository root
 ldconfig -p | grep libcuobjclient || echo "Set LD_LIBRARY_PATH to the libcuobjclient.so.1 directory"
 ```
 
 `kvbench/setup-rdma.sh` (run by `./deploy.sh --rdma`) installs the cuObject client runtime and
-writes each host's RDMA interface addresses into `cuobj.json` (DC transport), `cuobj_ext.json`
-(RC transport) and `cufile.json`.
+writes each host's RDMA interface addresses into `cuobj.json` (`rdma_transport_type` `DC_V1`),
+`cuobj_ext.json` (`EXT_RC_V1`) and `cufile.json`. NVIDIA's cuObject client selects its JSON (JavaScript Object Notation) file with
+`CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`, and does not use `CUFILE_ENV_PATH_JSON` for that
+selection ([cuObject getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)).
+Those notes also require CUDA Toolkit 13.1.1 or later and a compatible NVIDIA GPU driver.
 
 - Point results at a directory on a **separate filesystem** from any POSIX/NFS storage under
   test. kvbench records this as `fs_separation_ok` and marks a run INVALID when it fails.
@@ -57,8 +72,8 @@ writes each host's RDMA interface addresses into `cuobj.json` (DC transport), `c
 
 ## 2. Pre-run per-client ceiling and headroom check
 
-Before running timed KV-cache schedules, check that each of the P client hosts can drive full
-storage bandwidth without saturating client CPU (p95 <= 70%) or NIC (p95 <= 80% of line rate):
+Before running timed KV-cache (key-value cache) schedules, check that each of the P client hosts can drive full
+storage bandwidth without saturating client CPU (p95 <= 70%) or NIC (network interface card; p95 <= 80% of line rate):
 
 ```bash
 # POSIX / NFS-RDMA ceiling
@@ -69,7 +84,7 @@ python3 kvbench/runner.py ceiling \
   --protocol posix \
   --object-bytes 16777216 --count 64 --width 8
 
-# S3 (async TCP) ceiling
+# S3 (async TCP, Transmission Control Protocol) ceiling
 AWS_ENDPOINT_URL=http://<objects-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
 python3 kvbench/runner.py ceiling \
@@ -82,7 +97,7 @@ python3 kvbench/runner.py ceiling \
 # S3/RDMA (cuobj) ceiling: fails loudly, without TCP fallback, if RDMA is unavailable
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
-CUFILE_ENV_PATH_JSON=$PWD/kvbench/cuobj.json \
+CUOBJ_ENV_PATH_JSON=$PWD/kvbench/cuobj.json \
 python3 kvbench/runner.py ceiling \
   --out /tmp/kvbench_ceil_s3rdma \
   --results-prefix /var/tmp/kvbench_res/ceil_s3rdma \
@@ -101,21 +116,24 @@ controller, `kvbench/curves.sh TARGET NAME` runs this probe on every client at s
 ## 3. Building client-shape-invariant schedules
 
 Build a schedule from any supported inference trace
-(`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. Simulated DRAM
-per virtual node defaults to 2x the GPU KV pool (the SGLang host-DRAM KV tier default), clipped at
-75% of the platform's physical host DRAM:
+(`auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`) using virtual nodes. The examples
+use `traces/trace.jsonl`, an operator-supplied trace in one of those formats. This repository
+does not ship a lab trace; the self-test fixture is `kvbench/tests/mini_trace.jsonl.gz`. Simulated DRAM
+(dynamic random-access memory) per virtual node defaults to 2x the GPU KV pool (the SGLang, an LLM
+(large language model) serving runtime, host-DRAM KV tier default), clipped at
+75% of the platform's physical host DRAM. The GPU KV pool is the simulated HBM (high-bandwidth memory) KV:
 `min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)`. For example, Mixtral
-TP8 on H100 gets 578.7 GiB, because 2x the 289.4 GiB GPU KV pool is below the 1,536 GiB cap; on
+TP8 (tensor parallel size 8) on H100 gets 578.7 GiB, because 2x the 289.4 GiB GPU KV pool is below the 1,536 GiB cap; on
 B200, B300 or MI300X TP8 it gets 1,536 GiB, where the cap binds. `--dram-kv-gib` sets it
 explicitly. Simulated DRAM is metadata only and never depends on physical client RAM, so the
 client shape never changes the simulated cache. `--nodes P` sets how many physical clients
-execute the V virtual nodes (default 1 with `--vnodes`); for controller runs through `lib.sh`,
-P must equal the number of `HOSTS`.
+execute the V virtual nodes (default 1 with `--vnodes`, and 6 without `--vnodes`); for
+controller runs through `lib.sh`, P must equal the number of `HOSTS`.
 
 ```bash
 # Illustrative example A: P=2 physical clients, V=8 virtual nodes, default DRAM
 python3 kvbench/schedule.py build \
-  --trace /data/traces/agentic_lab_2000s.jsonl \
+  --trace traces/trace.jsonl \
   --trace-format auto \
   --out /tmp/sched_p2 \
   --model mixtral-8x22b --gpu H100 --preset write-through --tiers shared \
@@ -124,7 +142,7 @@ python3 kvbench/schedule.py build \
 
 # Illustrative example B: P=8 physical clients, same V=8 virtual nodes
 python3 kvbench/schedule.py build \
-  --trace /data/traces/agentic_lab_2000s.jsonl \
+  --trace traces/trace.jsonl \
   --trace-format auto \
   --out /tmp/sched_p8 \
   --model mixtral-8x22b --gpu H100 --preset write-through --tiers shared \
@@ -138,7 +156,7 @@ Check that `storage_io_fingerprint.sha256` is identical across both shapes befor
 jq '.storage_io_fingerprint, .working_set, .audit' /tmp/sched_p2/summary.json /tmp/sched_p8/summary.json
 ```
 
-Both SHA-256 fingerprints and op counts must match. `schedule_sha256` differs between the two,
+Both SHA-256 (Secure Hash Algorithm 256-bit digest) fingerprints and op counts must match. `schedule_sha256` differs between the two,
 because the node files are split differently; the storage I/O stream does not.
 
 `plan.py compile` without `--node` merges every `node<p>.jsonl` of the schedule, so the
@@ -206,7 +224,7 @@ is `native`, which writes the final key directly. Confirm in `/tmp/out_s3/teleme
 ```bash
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
-CUFILE_ENV_PATH_JSON=$PWD/kvbench/cuobj.json \
+CUOBJ_ENV_PATH_JSON=$PWD/kvbench/cuobj.json \
 python3 kvbench/runner.py run \
   --plan /tmp/run_s3 \
   --out /tmp/out_s3rdma \
@@ -254,7 +272,8 @@ PY
 
 - **`PASS`**: the run is valid and no gate failed. Client headroom held (CPU p95 <= 70%, NIC p95
   <= 80% of line rate, no swap), `fs_separation_ok: true`, audit hashes agree and clock offsets
-  are within the limit. M1 may be `unscored` when fewer than 100 turns qualify.
+  are within the limit. M1 may be `unscored` when fewer than 100 turns qualify. M5 is `n/a`, and
+  does not fail the run, when no warm turn fetches 8k-64k tokens.
 - **`FAIL`**: the run is valid, but storage missed a gate: M5 (resume hydration p95 > 1,000 ms
   for warm turns fetching 8k-64k tokens), M2 (read keep-up < 0.95, from aeiou timeline lag p99 /
   elapsed), M3 (staging would-be drops > 1% of writes + drops; `runner.py` passes
@@ -272,7 +291,8 @@ PY
 ## 6. Lab sign-off checklist
 
 - [ ] `python3 -m unittest discover -s kvbench/tests -p 'test_*.py'` passes on a lab client host
-      (or `kvbench/tests/test_e2e.sh`).
+      (or `kvbench/tests/test_e2e.sh`). The suite needs `bin/aeiou` and Python 3. It does not
+      start an external object server.
 - [ ] The ceiling check reports `headroom_passed: true` on all P client hosts.
 - [ ] The illustrative P=2 and P=8 schedules of the same V=8 workload have identical
       `storage_io_fingerprint`, and runs of both through aeiou move matching aggregate

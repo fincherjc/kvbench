@@ -1,8 +1,8 @@
 {
   "name": "GB200",
   "vendor": "NVIDIA",
-  "note": "NVIDIA GB200 Grace Blackwell superchip GPU, 180 GiB HBM3e",
-  "hbm_per_gpu_gib": 180.0,
+  "note": "NVIDIA GB200 Grace Blackwell Superchip: 372 GB HBM3E for 2 GPUs = 186 GB per GPU. hbm_per_gpu_gib stores that published GB figure, the same convention as the other profiles.",
+  "hbm_per_gpu_gib": 186.0,
   "memory": "HBM3e",
   "runtime_reserve_per_gpu_gib": 25.2,
   "aliases": [
@@ -10,5 +10,5 @@
     "Grace Blackwell"
   ],
   "host_dram_gib_per_8gpu": 1920.0,
-  "host_dram_reference": "8-GPU GB200 NVL: 4 Grace CPUs x 480 GB LPDDR5X"
+  "host_dram_reference": "Modeled 8-GPU slice of GB200 NVL72: 4 Grace Blackwell Superchips x 480 GB LPDDR5X CPU memory (NVIDIA GB200 NVL72 lists up to 480 GB LPDDR5X per superchip)"
 }

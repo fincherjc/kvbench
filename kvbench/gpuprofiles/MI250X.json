@@ -1,7 +1,7 @@
 {
   "name": "MI250X",
   "vendor": "AMD",
-  "note": "AMD Instinct MI250X 128 GB HBM2e",
+  "note": "AMD Instinct MI250X stored figure 128 = 2 GCDs x 64 GB HBM per GCD (OLCF Frontier user guide).",
   "hbm_per_gpu_gib": 128.0,
   "memory": "HBM2e",
   "runtime_reserve_per_gpu_gib": 17.9,
@@ -10,5 +10,5 @@
     "MI250"
   ],
   "host_dram_gib_per_8gpu": 1024.0,
-  "host_dram_reference": "OLCF Frontier (HPE Cray EX235a): 512 GiB DDR4 per node with 4x MI250X = 8 GCDs (https://docs.olcf.ornl.gov/systems/frontier_user_guide.html); x2 nodes = 1024 GiB per 8 MI250X"
+  "host_dram_reference": "OLCF Frontier (HPE Cray EX235a): 512 GB DDR4 per node with 4x MI250X = 8 GCDs (https://docs.olcf.ornl.gov/systems/frontier_user_guide.html); x2 nodes stored as 1024 per 8 MI250X"
 }

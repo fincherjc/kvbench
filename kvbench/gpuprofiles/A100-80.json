@@ -1,7 +1,7 @@
 {
   "name": "A100-80",
   "vendor": "NVIDIA",
-  "note": "NVIDIA A100 80GB (SXM/PCIe) HBM2e",
+  "note": "NVIDIA A100 80GB HBM2e (NVIDIA A100 page). DGX A100 640GB lists 640 GB total GPU memory; stored figure 80 is 640/8.",
   "hbm_per_gpu_gib": 80.0,
   "memory": "HBM2e",
   "runtime_reserve_per_gpu_gib": 11.0,
@@ -12,5 +12,5 @@
     "A100 SXM"
   ],
   "host_dram_gib_per_8gpu": 2048.0,
-  "host_dram_reference": "DGX A100 80GB factory config: 2 TB system memory"
+  "host_dram_reference": "DGX A100 640GB factory config: 2 TB system memory (NVIDIA DGX A100 user guide). NVIDIA A100 page lists A100 80GB as 80GB HBM2e."
 }

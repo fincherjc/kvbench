@@ -10,5 +10,5 @@
     "MI300"
   ],
   "host_dram_gib_per_8gpu": 2048.0,
-  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI300X recommended minimum system memory 2.0 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html); Dell XE9680 32 DIMMs, Lenovo SR685a V3 / Supermicro AS-8125GS-TNMR2 24 DIMMs"
+  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI300X recommended minimum system memory 2.0 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html). The MI300X health-check step passes at 1.5T or more; this profile uses the 2.0 TB figure."
 }

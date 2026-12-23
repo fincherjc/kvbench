@@ -1,13 +1,13 @@
 {
   "name": "MI325X",
   "vendor": "AMD",
-  "note": "AMD Instinct MI325X 256 GB HBM3E",
+  "note": "AMD Instinct MI325X 256 GB HBM3 published figure, stored in hbm_per_gpu_gib",
   "hbm_per_gpu_gib": 256.0,
-  "memory": "HBM3E",
+  "memory": "HBM3",
   "runtime_reserve_per_gpu_gib": 35.8,
   "aliases": [
     "Instinct MI325X"
   ],
   "host_dram_gib_per_8gpu": 2560.0,
-  "host_dram_reference": "AMD Instinct Customer Acceptance Guide: MI325X recommended minimum system memory 2.5 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi325x.html); Supermicro AS-8126GS-TNMR 24 DIMMs up to 6 TB"
+  "host_dram_reference": "AMD Instinct Customer Acceptance Guide prerequisites: MI325X minimum system memory 2.5 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html)"
 }

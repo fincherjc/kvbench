@@ -1,7 +1,8 @@
 # kvbench method: is this storage good enough as a KV-cache tier?
 
-kvbench tests whether a storage system can serve as a deep KV-cache tier (behind GPU HBM and host
-DRAM) for LLM inference, without GPUs. It drives real storage with the reads and writes a fleet of
+kvbench tests whether a storage system can serve as a deep KV-cache (key-value cache) tier
+(behind GPU HBM, high-bandwidth memory, and host DRAM, dynamic random-access memory) for LLM
+(large language model) inference, without GPUs. It drives real storage with the reads and writes a fleet of
 inference servers would issue, and scores only what storage controls. **aeiou is the only workload
 driver**: kvbench plans the timeline, aeiou executes it and measures it, and kvbench scores it.
 
@@ -23,8 +24,8 @@ gate runs out first.
 | Tier | What it is | Targets | Shared across servers? |
 |---|---|---|---|
 | HBM, DRAM | GPU and host memory (simulated) | – | no |
-| local | NVMe in each GPU server | `local-nvme` | no: a session that moves to another server misses |
-| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` | yes |
+| local | NVMe (non-volatile memory express) in each GPU server | `local-nvme` | no: a session that moves to another server misses |
+| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` (S3 is the S3-compatible object API; NFS is the Network File System; TCP is the Transmission Control Protocol; TLS is Transport Layer Security; RDMA is remote direct memory access) | yes |
 
 Schedules are built for one topology: `--tiers local`, `--tiers shared` or `--tiers both`
 (local first, then shared). Comparing a `local` run with a `both` run of the same workload shows
@@ -35,7 +36,7 @@ Connector behaviour (`--preset`):
 | Preset | Writes | Like |
 |---|---|---|
 | `write-through` (default) | every new chunk goes to the deep tiers after prefill; in `both`, to local and shared | LMCache |
-| `evict-chain` | deep tiers only see what falls out of the tier above (DRAM -> local -> shared) | tiered block managers such as Dynamo KVBM |
+| `evict-chain` | deep tiers only see what falls out of the tier above (DRAM -> local -> shared) | tiered block managers such as Dynamo KVBM (KV block manager) |
 
 Both promote shared hits into local. `--layer-groups N` splits each chunk into N objects
 (layer-wise transfer, smaller objects). Individual policies can be overridden (`--write-policy`,
@@ -46,12 +47,14 @@ that order; everything after the first miss is recomputed.
 
 ## How it works
 
+The numbered pipeline below is the kvbench measurement flow:
+
 ```
 1. ceiling (curves.sh)              aeiou ceiling probes per target at several in-flight widths,
                                      with client headroom recorded
 2. demand model (schedule.py)        trace sessions; simulate HBM/DRAM/local/shared per virtual
                                      inference node -> per-host schedules (lookups, GETs, PUTs, DELETEs)
-3. plan (plan.py)                    schedule -> aeiou timeline AST: sharded read lanes with one
+3. plan (plan.py)                    schedule -> aeiou timeline AST (abstract syntax tree): sharded read lanes with one
                                      measured group h<rid> per turn, write lane(s), one delete lane
 4. run (runner.py, sessions.sh)      bin/aeiou run of each host's plan, with HeadroomSampler,
                                      fs_separation, audit hashes and a clock-offset sample -> telemetry.json
@@ -61,7 +64,7 @@ that order; everything after the first miss is recomputed.
 
 **Measured by aeiou:** every storage operation, its latency and bytes, per-turn hydration (group
 `h<rid>`), GET answers (present or missing), timeline lag, host lateness and write staging.
-**Sampled by kvbench:** client CPU, NIC and swap (`HeadroomSampler`), and the clock offset against NTP.
+**Sampled by kvbench:** client CPU, NIC (network interface card) and swap (`HeadroomSampler`), and the clock offset against NTP (Network Time Protocol).
 **Simulated:** GPU memory, DRAM, cache hits and session arrivals (from the trace and the GPU template).
 **Looked up:** GPU prefill speed (the prefill curve), used only in M1.
 
@@ -69,13 +72,16 @@ that order; everything after the first miss is recomputed.
 
 The simulation runs over V virtual inference nodes (`--vnodes`), one GPU server each, independent
 of how many physical client hosts run the I/O. Simulated DRAM per virtual node defaults to 2x the
-GPU KV pool (the SGLang host-DRAM KV tier default), clipped at 75% of the platform's physical host
+GPU KV pool (the SGLang, an LLM serving runtime, host-DRAM KV tier default), clipped at 75% of the platform's physical host
 DRAM:
 `min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)`. The GPU KV pool is the
 node's simulated HBM KV (HBM - weights - runtime reserve). Each profile stores the reference host
-DRAM of that platform's 8-GPU server: 2,048 GiB on A100-80, H100, H100-NVL, H200, B200, B300 and
-MI300X; 1,920 GiB on GB200; 1,024 GiB on A100-40 and MI250X; 3,840 GiB on GH200; 2,560 GiB on
-MI325X; 3,072 GiB on MI350X and MI355X. For example, Mixtral TP8 on H100 gets 578.7 GiB, and
+DRAM of that platform's 8-GPU server: 2,048 on A100-80, H100, H200, B200, B300 and
+MI300X; 1,920 on GB200; 1,024 on A100-40 and MI250X; 3,840 on GH200; 2,560 on
+MI325X; 3,072 on MI350X and MI355X. The GH200 3,840 figure is a modeling assumption:
+8 × the GH200 superchip's up-to-480 GB LPDDR5X capacity. H100-NVL uses a modeling assumption
+of 2,048, which is not an official NVIDIA HGX H100 NVL platform claim. Unit storage is
+described in [kvbench/gpuprofiles/README.md](../kvbench/gpuprofiles/README.md). For example, Mixtral TP8 (tensor parallel size 8) on H100 gets 578.7 GiB, and
 Mixtral TP8 on B200 gets 1,536 GiB, where the host-DRAM cap binds. `--dram-kv-gib` is the only
 override and sets DRAM explicitly. Simulated DRAM is metadata only and never depends on physical
 client RAM, so small clients run the same GPU-server workload; `HeadroomSampler` watches real
@@ -115,7 +121,7 @@ before a late write lane has stored it; use speedup 1 for scored runs.
 | PUT | when prefill finishes (write-through) or on eviction (evict-chain) | native: `open`/`write`/`close`; staged: `.tmp` then `rename` |
 | DELETE | when a tier is over its capacity (`--local-cap-gib`, `--shared-cap-gib`) | `unlink` |
 
-The default write style is `native`. On S3, kvbench passes aeiou's `--object-direct-put` (from the
+The default write style is `native`. On S3 (the S3-compatible object API), kvbench passes aeiou's `--object-direct-put` (from the
 aeiou patch series), so a staged write is one PUT of the final key instead of a CopyObject plus
 DELETE; the report records `object_direct_put` and `object_copy_objects`.
 `--s3 async` (default for `s3-tcp`/`s3-tls`), `blocking` or `rdma` selects the S3 client mode.
@@ -154,7 +160,7 @@ curve-dependent.
 
 | Gate | Question | Measure | Default bar |
 |---|---|---|---|
-| **M5 Resume latency** | How long does a resume wait? | p95 hydration of warm turns fetching 8k-64k tokens. Independent of the prefill curve. | <= 1,000 ms |
+| **M5 Resume latency** | How long does a resume wait? | p95 hydration of warm turns fetching 8k-64k tokens. Independent of the prefill curve. If no warm turn falls in that window, M5 is `n/a` and does not fail the run. | <= 1,000 ms |
 | **M1 Token-rate margin** | Is a resume faster than recompute? | For warm turns fetching >= 8,192 tokens: GPU recompute time of those tokens (prefill curve stored in the plan) / hydration time of group `h<rid>`, 5th percentile. Needs >= 100 such turns, otherwise UNSCORED. | >= 2.0x |
 
 ### Storage gates
@@ -166,7 +172,11 @@ curve-dependent.
 | **M4 Read-after-write** | Is written KV there when needed? | Planned GETs minus reads aeiou completed, / planned GETs. Per turn: planned GET opens minus GET opens aeiou answered "present" (aeiou's answers file), with the number and fraction of turns with misses and the worst turn. | <= 1% |
 
 The report also gives aggregate read and write bandwidth, hydration p95 and storage throughput in
-tokens/s (MLPerf-compatible headline metrics).
+tokens/s. These are kvbench headline metrics. kvbench has no MLPerf Storage dependency and does
+not claim MLPerf (a machine-learning benchmark suite published by MLCommons) submission
+compatibility. The result JSON (JavaScript
+Object Notation) still stores them under the key
+`mlperf_metrics`.
 
 **Why M5.** M1 can pass while users wait seconds (a long prefix that is slow to recompute and slow
 to fetch). M5 is an absolute budget that needs no GPU number.
@@ -182,8 +192,8 @@ weakness shows up as drops (M3) and later misses (M4), not as hidden backlog.
 
 | Verdict | Meaning |
 |---|---|
-| PASS | The run is valid and no gate failed |
-| FAIL | Storage missed a gate (including staging drops while the client was healthy). The report names the failing gates |
+| PASS | The run is valid and no gate failed. M1 may be unscored. M5 may be `n/a` when no warm turn fetches 8k-64k tokens. |
+| FAIL | Storage missed a gate (including staging drops while the client was healthy). The report names the failing gates. |
 | INVALID | The client side or the run's inputs cannot be trusted, so storage is not judged |
 | M1 unscored | M1 could not be scored (fewer than 100 qualifying turns); does not fail the run |
 
@@ -195,7 +205,7 @@ A run is **INVALID** when any of these holds:
   line rate, or swap activity (the dispatch-lateness and buffer-exhaustion limits are also
   evaluated when those values are recorded);
 - aeiou invalidated the run because host dispatch lateness p99 exceeded its 10 ms limit;
-- results share a filesystem with POSIX data under test (`fs_separation`);
+- results share a filesystem with POSIX (local-file interface) data under test (`fs_separation`);
 - aeiou timeline lag p99 is missing on a replay client, or staging telemetry is missing on a
   replay plan with writes;
 - an audit hash present on several clients disagrees, or a client's storage I/O fingerprint
@@ -208,7 +218,7 @@ are never counted as storage failures.
 ### Audit hashes and clock skew
 
 - **Audit hashes.** `schedule.py` writes `audit` (trace, schedule and storage I/O fingerprint
-  SHA-256) to `summary.json`. `plan.py` copies the trace, schedule and summary hashes and the
+  SHA-256, the Secure Hash Algorithm 256-bit digest) to `summary.json`. `plan.py` copies the trace, schedule and summary hashes and the
   fingerprint into `plan.json`. `runner.py` records them, the plan and AST hashes, and the
   SHA-256 of the target env files named by `SHARED_TARGET` / `LOCAL_TARGET`, in
   `telemetry.json`. `score.py` compares hashes that are present across clients and writes an
@@ -234,9 +244,9 @@ not read this flag, so check it before relying on M1.
 
 | Curve | Status |
 |---|---|
-| mixtral-8x22b, H100, TP8 | Calibrated: 32,768 tok/s from a batched vLLM measurement; linear, so slightly favours the GPU at long context |
-| gpt-oss-120b, H100, TP1 | Calibrated: measured TTFT at concurrency 1; use only with `--tp 1` schedules |
-| dense-320k, H100, TP8 | **Not calibrated**: order-of-magnitude estimate, about 10x too slow, which makes storage look better than it is. Measure and fit a real curve first |
+| mixtral-8x22b, H100, TP8 | Calibrated: 32,768 tok/s from a batched vLLM measurement ([vLLM PR 9384 comment](https://github.com/vllm-project/vllm/pull/9384#issuecomment-2421448973)). The curve is linear and has no long-context attention term, so it overstates GPU speed at 64k+ tokens. That overstatement is conservative for storage, because M1 then demands a faster hydration to beat the GPU. |
+| gpt-oss-120b, H100, TP1 | Calibrated from a third-party TTFT (time to first token) measurement at concurrency 1 ([Millstone AI benchmark](https://www.millstoneai.com/inference-benchmark/gpt-oss-120b-mxfp4-1x-h100-sxm), Secondary). Use only with `--tp 1` schedules. MXFP4 is the microscaling 4-bit weight format named by that benchmark. |
+| dense-320k, H100, TP8 | **Not calibrated**: llm-d order-of-magnitude estimate ([latency profiles](https://github.com/llm-d/llm-d-inference-sim/blob/main/docs/latency-profiles.md)). Do not treat M1 from this curve as a measured GPU speed. Measure and fit a real curve first. |
 
 Fit a curve from measurements with
 `prefill.py fit points.csv --model M --gpu G --tp N --dtype D --source "..." --out prefillprofiles/X.json`.
@@ -259,7 +269,8 @@ Both are accepted by `plan.py`, `runner.py host` and the controller scripts (for
 - Session mode clones trace sessions when a rate needs more sessions than the trace has.
 - Turns outside the scored window (`warm` false) are not scored for M1 and M5.
 - Reads of sessions on the same read shard run one after another; reads of different shards overlap.
-- Host-to-GPU copies and GPUDirect paths are not measured; S3 over RDMA lands in host memory.
-- LRU everywhere; production engines may retain prefixes more cleverly.
+- Host-to-GPU copies and GPUDirect paths are not measured; S3 over RDMA (remote direct memory
+  access) lands in host memory.
+- LRU (least recently used) everywhere; production engines may retain prefixes more cleverly.
 - Model geometry and GPU templates are approximations; check `models.py` against each model's
   config.json before publishing.

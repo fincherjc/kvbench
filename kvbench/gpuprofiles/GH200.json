@@ -1,7 +1,7 @@
 {
   "name": "GH200",
   "vendor": "NVIDIA",
-  "note": "NVIDIA GH200 Grace Hopper 96 GiB HBM3",
+  "note": "NVIDIA GH200 Grace Hopper: 96 GB HBM3 published figure, stored in hbm_per_gpu_gib. The Grace Performance Tuning Guide also lists a 144 GB HBM3e variant; this profile uses 96.",
   "hbm_per_gpu_gib": 96.0,
   "memory": "HBM3",
   "runtime_reserve_per_gpu_gib": 13.4,
@@ -10,5 +10,5 @@
     "GH200 96GB"
   ],
   "host_dram_gib_per_8gpu": 3840.0,
-  "host_dram_reference": "8x GH200 Grace Hopper superchips: 8 x 480 GB LPDDR5X CPU memory"
+  "host_dram_reference": "Modeling assumption: 8 x 480 GB. NVIDIA Grace Performance Tuning Guide lists GH200 CPU memory up to 480 GB LPDDR5X; it does not define an 8-GPU GH200 server SKU."
 }

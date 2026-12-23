@@ -9,5 +9,5 @@
   "s_per_token2": 0.0,
   "calibrated": false,
   "source": "llm-d inference-sim 70B H100 TP8 latency profile. https://github.com/llm-d/llm-d-inference-sim/blob/main/docs/latency-profiles.md",
-  "note": "NOT A MEASUREMENT. llm-d documents these values as order-of-magnitude estimates tuned for ~256-token prompts. 0.5 ms/token = 2,000 tok/s, roughly 10x slower than a 70B TP8 H100 prefill, which makes storage look ~10x better than it is. Replace with a measured long-context curve (prefill.py fit) before scoring dense-320k."
+  "note": "NOT A MEASUREMENT. llm-d documents these values as order-of-magnitude estimates tuned for about 256-token prompts. 0.5 ms/token is 2,000 tok/s at 32k if the linear term dominates. Replace with a measured long-context curve (prefill.py fit) before scoring dense-320k."
 }

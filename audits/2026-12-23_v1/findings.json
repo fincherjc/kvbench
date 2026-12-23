@@ -1,0 +1,993 @@
+{
+  "schema_version": "1.0",
+  "audit_date": "2026-12-23",
+  "auth_mode": "logged_out_public",
+  "source_of_truth": "live_html",
+  "check_agent_readiness": true,
+  "include_unverified_links_table": true,
+  "allowed_sources": {
+    "official_public": [
+      "https://ubuntu.com/about/release-cycle",
+      "https://documentation.ubuntu.com/release-notes/24.04/",
+      "https://www.nvidia.com/en-us/data-center/gb200-nvl72/",
+      "https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html",
+      "https://docs.nvidia.com/dgx/dgxb300-user-guide/introduction-to-dgxb300.html",
+      "https://docs.nvidia.com/dgx/dgxa100-user-guide/introduction-to-dgxa100.html",
+      "https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html",
+      "https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components",
+      "https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html",
+      "https://networking-docs.nvidia.com/connectx5enhw/",
+      "https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html",
+      "https://docs.olcf.ornl.gov/systems/frontier_user_guide.html",
+      "https://docs.sglang.io/docs/advanced_features/hicache_design",
+      "https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/data-sheets/amd-instinct-mi300x-data-sheet.pdf"
+    ],
+    "secondary_unofficial": [
+      {
+        "label": "Millstone AI benchmark",
+        "url": "https://www.millstoneai.com/inference-benchmark/gpt-oss-120b-mxfp4-1x-h100-sxm"
+      },
+      {
+        "label": "Tom's Hardware Blackwell announcement coverage",
+        "url": "https://www.tomshardware.com/pc-components/gpus/nvidias-next-gen-ai-gpu-revealed-blackwell-b200-gpu-delivers-up-to-20-petaflops-of-compute-and-massive-improvements-over-hopper-h100"
+      }
+    ]
+  },
+  "verification_dead_ends": [
+    "MinIO downloads required by the self-test are a dead end for a logged-out reader: https://dl.min.io/server/minio/release/linux-amd64/archive/minio.RELEASE.2025-09-07T16-13-09Z and https://dl.min.io/server/minio/release/linux-amd64/minio both returned HTTP 410, and the docs give no alternate install source.",
+    "The H100-NVL host-DRAM claim 'HGX H100 NVL: 2 TB system memory' has no official NVIDIA HGX H100 NVL platform page. H100 NVL is documented as a 94 GB PCIe GPU; the 2 TB server figure could not be confirmed publicly.",
+    "OEM host-memory claims in kvbench/gpuprofiles/README.md (Dell XE9680, Lenovo SR685a V3, Supermicro AS-8125GS-TNMR2, Supermicro AS-8126GS-TNMR, HPE ProLiant Compute XD685) are not linked to public datasheets and were not verified.",
+    "The 'MLPerf-compatible headline metrics' claim is not tied to a cited MLPerf Storage rules version, so a logged-out reader cannot confirm compatibility from the kvbench docs.",
+    "third_party/aeiou-pr/PR_SUMMARY.md test pass counts cannot be reproduced from the public MinIO archive, which returned HTTP 410.",
+    "GitHub blob HTML-to-Markdown extraction returned an empty README body even though logged-out HTML and raw markdown contained the document. Agents that only convert blob HTML have no reliable body.",
+    "AMD MI300X product page https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html failed to connect from this audit host (curl status 000). The MI300X 192 GB HBM3 claim was instead checked against the AMD datasheet PDF."
+  ],
+  "agent_readiness_baseline": [
+    {
+      "id": "BASE-01",
+      "severity": "Med",
+      "scope": "GitHub repository docs for fincherjc/kvbench",
+      "issue_type": "Agent-accessibility baseline",
+      "verbatim_quote": "GET https://github.com/fincherjc/kvbench/llms.txt returned HTTP 404; raw llms.txt also returned HTTP 404. Accept: text/markdown on the repository URL still returned content-type text/html.",
+      "why_it_breaks": "There is no llms.txt index and no Markdown content negotiation. Agents can still fetch raw.githubusercontent.com URLs, which returned HTTP 200 text/plain for every audited markdown file, but a generic HTML crawler is not offered a markdown export.",
+      "status": "Verified"
+    },
+    {
+      "id": "BASE-02",
+      "severity": "Med",
+      "scope": "GitHub blob HTML-to-Markdown conversion",
+      "issue_type": "HTML-to-MD conversion loss",
+      "verbatim_quote": "WebFetch of https://github.com/fincherjc/kvbench/blob/main/README.md returned 'Lines: 0' and an empty markdown source fence, while a logged-out curl of the same blob returned HTML whose markdown-body contained 'aeiou is the only workload driver'.",
+      "why_it_breaks": "Some HTML-to-Markdown extractors drop the GitHub blob body even though the live logged-out HTML contains the document. An agent that trusts the converted blob can audit an empty page. The raw markdown URL remains the reliable public source.",
+      "status": "Verified"
+    },
+    {
+      "id": "BASE-03",
+      "severity": "Low",
+      "scope": "All audited markdown files",
+      "issue_type": "Native Markdown availability",
+      "verbatim_quote": "raw.githubusercontent.com/fincherjc/kvbench/main/README.md returned HTTP 200 and content-type text/plain; charset=utf-8. The same was true for DEPLOY.md, docs/*.md, kvbench README files, and third_party/aeiou-pr/PR_SUMMARY.md.",
+      "why_it_breaks": "Native markdown is publicly available, so the repository is agent-readable if the fetcher uses the raw URL. GitHub blob pages do not show a Last Updated date or a version-history table.",
+      "status": "Verified"
+    },
+    {
+      "id": "BASE-04",
+      "severity": "Low",
+      "scope": "Diagrams and PDFs",
+      "issue_type": "Diagram fallback and PDF drift",
+      "verbatim_quote": "Audited markdown contains ASCII pipeline fences and no image links, and the repository exposes no PDF of these documents.",
+      "why_it_breaks": "There is no raster diagram whose labels could be lost, and no PDF cover that could drift from the live markdown. Pipeline meaning still lives in unlabeled fenced blocks.",
+      "status": "Verified"
+    }
+  ],
+  "documents": [
+    {
+      "doc_id": "readme",
+      "title": "kvbench README",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/README.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 9,
+        "tables": 4,
+        "figures": 1
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu",
+          "pinned_version": "not pinned in this file",
+          "official_eol": "n/a",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "Internal relative links resolve. No external http links. GitHub blob HTTP 200; raw HTTP 200."
+    },
+    {
+      "doc_id": "deploy",
+      "title": "Deploying kvbench in the lab",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/DEPLOY.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/DEPLOY.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 11,
+        "tables": 5,
+        "figures": 0
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu client hosts",
+          "pinned_version": "24.04",
+          "official_eol": "standard support through May 2029 (Verified)",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "Internal links resolve. No external http links."
+    },
+    {
+      "doc_id": "architecture",
+      "title": "kvbench architecture",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/docs/ARCHITECTURE_V4.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/docs/ARCHITECTURE_V4.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 9,
+        "tables": 1,
+        "figures": 1
+      },
+      "version_inventory": [
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        }
+      ],
+      "link_summary": "No external http links. Section cross-references are prose, not anchors."
+    },
+    {
+      "doc_id": "method",
+      "title": "kvbench method",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/docs/METHOD.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/docs/METHOD.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 19,
+        "tables": 6,
+        "figures": 1
+      },
+      "version_inventory": [],
+      "link_summary": "No external http links."
+    },
+    {
+      "doc_id": "runbook",
+      "title": "kvbench runbook",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/docs/RUNBOOK.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/docs/RUNBOOK.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 8,
+        "tables": 6,
+        "figures": 0
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu",
+          "pinned_version": "24.04 LTS",
+          "official_eol": "standard security maintenance until 31 May 2029 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "ConnectX",
+          "pinned_version": "ConnectX-5+",
+          "official_eol": "ConnectX-5 product line end-of-life (Verified)",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "Internal relative links resolve."
+    },
+    {
+      "doc_id": "lab-validation",
+      "title": "Lab Validation Runbook",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/docs/LAB_VALIDATION_RUNBOOK.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/docs/LAB_VALIDATION_RUNBOOK.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 17,
+        "tables": 0,
+        "figures": 0
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu",
+          "pinned_version": "24.04 LTS",
+          "official_eol": "standard security maintenance until 31 May 2029 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        }
+      ],
+      "link_summary": "No markdown links. Placeholder endpoints use angle-bracket hostnames."
+    },
+    {
+      "doc_id": "kit-readme",
+      "title": "kvbench runnable kit README",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/kvbench/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/kvbench/README.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 8,
+        "tables": 4,
+        "figures": 1
+      },
+      "version_inventory": [],
+      "link_summary": "Internal relative links resolve."
+    },
+    {
+      "doc_id": "gpu-profiles",
+      "title": "GPU templates",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/kvbench/gpuprofiles/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/kvbench/gpuprofiles/README.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 1,
+        "tables": 3,
+        "figures": 0
+      },
+      "version_inventory": [
+        {
+          "component": "GB200 HBM",
+          "pinned_version": "180 GiB",
+          "official_eol": "NVIDIA GB200 superchip lists 372 GB HBM3E for 2 GPUs (Verified mismatch)",
+          "secondary_source": ""
+        },
+        {
+          "component": "H100-NVL HBM",
+          "pinned_version": "94 GiB",
+          "official_eol": "NVIDIA H100 NVL product brief 94 GB HBM3 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "Ubuntu",
+          "pinned_version": "n/a",
+          "official_eol": "n/a",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "Five external links checked HTTP 200: OLCF Frontier guide and four AMD acceptance-guide pages."
+    },
+    {
+      "doc_id": "prefill-profiles",
+      "title": "Prefill curves",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/kvbench/prefillprofiles/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/kvbench/prefillprofiles/README.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 3,
+        "tables": 1,
+        "figures": 0
+      },
+      "version_inventory": [],
+      "link_summary": "No URLs in the markdown. Calibration citations live in the JSON curve files."
+    },
+    {
+      "doc_id": "aeiou-pr-summary",
+      "title": "aeiou PR summary (third_party)",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/main/third_party/aeiou-pr/PR_SUMMARY.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/main/third_party/aeiou-pr/PR_SUMMARY.md",
+      "live_last_updated": "not shown on GitHub blob; main HEAD commit 2026-12-22 22:19 ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 5,
+        "tables": 0,
+        "figures": 0
+      },
+      "version_inventory": [
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        },
+        {
+          "component": "MinIO",
+          "pinned_version": "RELEASE.2025-09-07T16-13-09Z",
+          "official_eol": "archive download HTTP 410 (Verified)",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "No URLs. third_party document audited separately from product docs."
+    }
+  ],
+  "findings": [
+    {
+      "id": "README-01",
+      "doc_id": "readme",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Quick start",
+      "verbatim_quote": "cd kvbench\ncp cluster.env.example cluster.env && vi cluster.env     # HOSTS, S3 endpoints and keys, NFS_EXPORT, targets\n./deploy.sh                                            # install on every host in HOSTS",
+      "why_it_breaks": "A logged-out reader is dropped into cd kvbench with no clone URL, no Rust toolchain step, no trace download, and no statement that bin/aeiou, scripts/, and third_party/ must exist beside kvbench/. An agent executing the block cannot obtain the repository or the workload driver from this section.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-02",
+      "doc_id": "readme",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Quick start",
+      "verbatim_quote": "./tests/test_e2e.sh                                    # self-test on one machine (needs MinIO)",
+      "why_it_breaks": "The self-test requires MinIO at ~/.local/aeiou-tools/minio, but this file never says where to install it or which release. The historical MinIO archive URL for the release named in third_party returns HTTP 410, so a reader cannot complete the documented self-test from public docs.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-03",
+      "doc_id": "readme",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Quick start",
+      "verbatim_quote": "./deploy.sh                                            # install on every host in HOSTS",
+      "why_it_breaks": "deploy.sh rsyncs only the kvbench/ directory to /tmp/kvbench and setup.sh installs that directory at /opt/kvbench. setup.sh then looks for ../bin/aeiou and ../scripts/build_aeiou.sh, which are not deployed. After this quick start, remote hosts do not receive the aeiou binary or the build script the rest of the README says the kit needs.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-04",
+      "doc_id": "readme",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Storage targets",
+      "verbatim_quote": "| `nfs-rdma` | shared | files, O_DIRECT | NFSv4.2, `proto=rdma,port=20049`, `lookupcache=positive,actimeo=1` |",
+      "why_it_breaks": "The shipped nfs-rdma.env mount options also include rsize=1048576, wsize=1048576, and hard. A reader or agent reconstructing the mount from this table omits options that change failure behavior and transfer size.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-05",
+      "doc_id": "readme",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Metrics and verdicts",
+      "verbatim_quote": "`INVALID` | the run cannot be trusted: a client headroom gate tripped, aeiou host lateness, results on the data filesystem, missing telemetry, audit hash mismatch, or clock skew over the limit",
+      "why_it_breaks": "METHOD.md and ARCHITECTURE_V4.md define the telemetry condition more narrowly: missing timeline lag p99, or missing staging telemetry on a plan with writes. The broader README phrase lets an agent treat any absent telemetry field as INVALID.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-06",
+      "doc_id": "readme",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Opening paragraph and How it works",
+      "verbatim_quote": "kvbench benchmarks a storage system as a deep KV-cache tier for LLM inference, sitting behind GPU HBM and host DRAM, without needing GPUs.",
+      "why_it_breaks": "KV, LLM, HBM, DRAM, and later RDMA, NVMe, TP, and NIC are used before expansion. A human new to the project and an agent building a glossary cannot resolve the terms from this file alone.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-08",
+      "doc_id": "readme",
+      "severity": "Low",
+      "bucket": "Accessibility & Diagram Semantics",
+      "section": "How it works",
+      "verbatim_quote": "trace (AIPerf/Mooncake, Azure, ShareGPT, AgentX, prompt trace v1)\n  -> schedule.py   tier simulation over V virtual inference nodes",
+      "why_it_breaks": "The pipeline is an ASCII fence, so the text survives HTML-to-Markdown. It has no caption or surrounding sentence that names the diagram, so a screen-reader user hears an unlabeled code block before the later bullets.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-01",
+      "doc_id": "deploy",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "1. Unpack and configure",
+      "verbatim_quote": "scp <kvbench archive>.zip client-0:~ && ssh client-0   # client-0 = the controller, HOSTS[0]\nunzip <kvbench archive>.zip && cd <repository root>/kvbench && chmod +x *.sh *.py tests/*.sh",
+      "why_it_breaks": "The public repository has no release archive linked from this guide, and the placeholders are not replaced by a clone URL. An external reader cannot obtain the tree this step assumes.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-02",
+      "doc_id": "deploy",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "2. Install and check",
+      "verbatim_quote": "./deploy.sh && ./deploy.sh --rdma          # every host: \"setup complete\", \"setup-rdma complete\"\ncd /opt/kvbench\n./tests/test_e2e.sh     # unittest suite through bin/aeiou; MinIO at ~/.local/aeiou-tools/minio",
+      "why_it_breaks": "After deploy, the kit lives at /opt/kvbench, but runner.py looks for the aeiou binary at the parent of that directory (/opt/bin/aeiou) unless AEIOU_BIN is set. deploy.sh does not copy bin/aeiou. The self-test line also names the MinIO path without an install step, and the documented MinIO release archive returns HTTP 410.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-03",
+      "doc_id": "deploy",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "1. Unpack and configure",
+      "verbatim_quote": "If the Objects endpoint rejects cuObject's DC token, set `CUFILE_ENV_PATH_JSON=${KVBENCH_DIR}/cuobj_ext.json` (RC transport) in `targets/s3-rdma.env`.",
+      "why_it_breaks": "Current NVIDIA cuObject client docs say configuration-file selection uses CUOBJ_ENV_PATH_JSON or /etc/cuobj.json, and that the client does not use CUFILE_ENV_PATH_JSON. An operator who follows this sentence can leave the shipped cuobj.json unselected, including the RDMA addresses setup-rdma.sh writes.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-04",
+      "doc_id": "deploy",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "0. Before you start",
+      "verbatim_quote": "S3: the Objects test bucket, access keys, HTTP/HTTPS endpoints, and the RDMA endpoint if it differs.",
+      "why_it_breaks": "targets/s3-rdma.env always sets S3_RDMA_ENDPOINT=${S3_RDMA_ENDPOINT}. If that variable is left unset, as cluster.env.example does by commenting it out, targets.py leaves the literal string ${S3_RDMA_ENDPOINT} and runner.py uses it as AWS_ENDPOINT_URL. The guide's 'if it differs' wording does not warn that an unset variable becomes a literal endpoint.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-05",
+      "doc_id": "deploy",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "0. Before you start",
+      "verbatim_quote": "S3 over RDMA (`s3-rdma`): an RDMA NIC in each client, `libcuobjclient.so.1`, and an aeiou built with `--features cuobj` (`scripts/build_aeiou.sh --cuobj`).",
+      "why_it_breaks": "NVIDIA's public cuObject getting-started page requires CUDA Toolkit 13.1.1 or later, a matching GPU driver, and ConnectX-5 or newer. This section names the library and the NIC role but not the CUDA version or driver prerequisite, so an agent can attempt RDMA setup on an unsupported toolkit.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-06",
+      "doc_id": "deploy",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "4. Size the 128-GPU fleet and pick rates",
+      "verbatim_quote": "mkdir -p traces && cp /path/to/agentic_lab_2000s.jsonl traces/",
+      "why_it_breaks": "The 128-GPU walk-through depends on agentic_lab_2000s.jsonl, but no public location, checksum, or format note is given. A reader cannot obtain the trace from this guide.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-07",
+      "doc_id": "deploy",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "0. Before you start",
+      "verbatim_quote": "`P >= 1` Ubuntu 24.04 client hosts (UVMs), with passwordless SSH from the controller",
+      "why_it_breaks": "UVM is not expanded on first use. Later docs also use UVM without defining it.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-08",
+      "doc_id": "deploy",
+      "severity": "Low",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "0. Before you start",
+      "verbatim_quote": "`P >= 1` Ubuntu 24.04 client hosts (UVMs)",
+      "why_it_breaks": "Ubuntu 24.04 LTS standard security maintenance runs through May 2029, so the pin is currently supported. The guide does not state that support window, which an agent checking lifecycle cannot confirm from the doc alone.",
+      "status": "Verified"
+    },
+    {
+      "id": "ARCH-01",
+      "doc_id": "architecture",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "8. aeiou patches kvbench relies on",
+      "verbatim_quote": "It is configured through the endpoint and `CUFILE_ENV_PATH_JSON`.",
+      "why_it_breaks": "NVIDIA cuObject client release notes state that cuObject does not select its JSON configuration through CUFILE_ENV_PATH_JSON. The architecture description matches kvbench's current code and disagrees with the current public NVIDIA client contract, so an implementer following either source will configure a different variable.",
+      "status": "Verified"
+    },
+    {
+      "id": "ARCH-02",
+      "doc_id": "architecture",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "3. GPU-server-scaled, shape-invariant virtual-node tiering",
+      "verbatim_quote": "Host DRAM per 8-GPU node: 2,048 GiB on A100-80, H100, H100-NVL, H200, B200, B300 and MI300X; 1,920 GiB on GB200; 1,024 GiB on A100-40 and MI250X; 3,840 GiB on GH200; 2,560 GiB on MI325X; 3,072 GiB on MI350X and MI355X.",
+      "why_it_breaks": "H100-NVL is grouped with the 2,048 GiB platforms. NVIDIA documents H100 NVL as a PCIe card with 94 GB HBM3, and the public H100 page lists HGX H100 for SXM systems, not an HGX H100 NVL server with 2 TB. The 2,048 GiB H100-NVL host-DRAM figure could not be confirmed from an official platform page.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "ARCH-03",
+      "doc_id": "architecture",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "3. GPU-server-scaled, shape-invariant virtual-node tiering",
+      "verbatim_quote": "Without `--vnodes`, `schedule.py` runs in a per-client mode where each of the `--nodes` clients simulates its own share of the fleet (`--hosts`, `--fleet-gpus` or `--gpus-per-node`).",
+      "why_it_breaks": "This is accurate, but the runbook flag table presents `--nodes` only as `1 with --vnodes` and never states the per-client default of 6. An agent that reads only the architecture still needs the code default, which the operator runbook omits.",
+      "status": "Verified"
+    },
+    {
+      "id": "ARCH-04",
+      "doc_id": "architecture",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "2. Normalized trace schema and adapters",
+      "verbatim_quote": "Canonical form: aeiou's common prompt trace v1 (JSON Lines), extended with a `kvbench` object.",
+      "why_it_breaks": "JSONL/JSON Lines, SHA-256, LRU, and RDMA appear without expansion in this document.",
+      "status": "Verified"
+    },
+    {
+      "id": "ARCH-05",
+      "doc_id": "architecture",
+      "severity": "Low",
+      "bucket": "Accessibility & Diagram Semantics",
+      "section": "1. Pipeline",
+      "verbatim_quote": "trace (any supported format)\n  -> traces.py        canonical prompt-trace v1 JSONL (+ kvbench extension)",
+      "why_it_breaks": "The pipeline diagram is plain text and readable, but it is an unlabeled fence. No image alt text is missing because the repository docs contain no raster figures.",
+      "status": "Verified"
+    },
+    {
+      "id": "METHOD-01",
+      "doc_id": "method",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "The scorecard",
+      "verbatim_quote": "The report also gives aggregate read and write bandwidth, hydration p95 and storage throughput in tokens/s (MLPerf-compatible headline metrics).",
+      "why_it_breaks": "ARCHITECTURE_V4.md says kvbench is standalone with no dependency on MLPerf Storage. This sentence claims MLPerf compatibility without naming the MLPerf Storage version, metric definitions, or rules. Public MLPerf Storage v3 pages describe KV-cache tokens/s and bandwidth, but the kvbench report fields were not shown to follow those submission rules. An agent cannot verify the compatibility claim from the docs.",
+      "status": "Unverified"
+    },
+    {
+      "id": "METHOD-02",
+      "doc_id": "method",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Verdicts",
+      "verbatim_quote": "| PASS | The run is valid and no gate failed |",
+      "why_it_breaks": "The PASS row does not say that M1 may be unscored. The next row and the README do. A reader using only this table can treat an unscored M1 as incompatible with PASS.",
+      "status": "Verified"
+    },
+    {
+      "id": "METHOD-03",
+      "doc_id": "method",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "What a resuming user sees (all deep tiers together)",
+      "verbatim_quote": "| **M5 Resume latency** | How long does a resume wait? | p95 hydration of warm turns fetching 8k-64k tokens. Independent of the prefill curve. | <= 1,000 ms |",
+      "why_it_breaks": "score.py sets M5 to n/a when no warm turn falls in the 8k-64k window, and an n/a gate does not fail the run. The method table presents only the pass bar, so a short run with no qualifying M5 turns is not explained.",
+      "status": "Verified"
+    },
+    {
+      "id": "METHOD-04",
+      "doc_id": "method",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Tiers and topologies",
+      "verbatim_quote": "| HBM, DRAM | GPU and host memory (simulated) | – | no |",
+      "why_it_breaks": "HBM, DRAM, LRU, RDMA, and MLPerf are used without expansion in this file.",
+      "status": "Verified"
+    },
+    {
+      "id": "METHOD-05",
+      "doc_id": "method",
+      "severity": "Low",
+      "bucket": "Copyediting & Structural Hygiene",
+      "section": "Prefill curves",
+      "verbatim_quote": "| mixtral-8x22b, H100, TP8 | Calibrated: 32,768 tok/s from a batched vLLM measurement; linear, so slightly favours the GPU at long context |",
+      "why_it_breaks": "prefillprofiles/README.md describes the same curve as overstating GPU speed at 64k+ and says that is conservative for storage. The method wording 'slightly favours the GPU' is directionally consistent but does not say the long-context effect is unbounded by a measured attention term.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-01",
+      "doc_id": "runbook",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "2. Install and targets",
+      "verbatim_quote": "cd kvbench\ncp cluster.env.example cluster.env && vi cluster.env   # HOSTS, endpoints, keys, NFS_EXPORT, SHARED/LOCAL_TARGET\n./deploy.sh            # packages, aeiou (if bin/aeiou is missing), sysctls on every host in HOSTS",
+      "why_it_breaks": "The comment says deploy builds aeiou if bin/aeiou is missing. On a remote host after deploy, setup.sh looks for /opt/bin/aeiou and /opt/scripts/build_aeiou.sh because only kvbench/ was rsynced to /opt/kvbench. The documented install path does not place the binary or the build script where setup.sh searches.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-02",
+      "doc_id": "runbook",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "2. Install and targets",
+      "verbatim_quote": "| `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `cuobj.json` (DC transport); set `CUFILE_ENV_PATH_JSON` to `cuobj_ext.json` for RC |",
+      "why_it_breaks": "NVIDIA's current cuObject client documentation says JSON file selection uses CUOBJ_ENV_PATH_JSON and does not use CUFILE_ENV_PATH_JSON. Following this table can fail to select cuobj_ext.json for RC transport.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-03",
+      "doc_id": "runbook",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "4. Schedules (session mode)",
+      "verbatim_quote": "| `--nodes` | 1 with `--vnodes` | P physical client hosts that execute them; must equal the number of `HOSTS` |",
+      "why_it_breaks": "schedule.py defaults --nodes to 1 only in virtual-node mode. Without --vnodes the default is 6. The table omits that default, so an agent building a per-client schedule from this runbook will assume the wrong host count.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-04",
+      "doc_id": "runbook",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "7. Troubleshooting",
+      "verbatim_quote": "| `no prefill curve` / `Add prefillprofiles/...` | model/GPU/TP has no curve | add one (`prefill.py fit`) or pass `--prefill FILE` to `plan.py` |",
+      "why_it_breaks": "plan.py catches the missing-curve SystemExit and falls back to the schedule's linear prefill_tps for M1. The controller path therefore does not stop with this error. The troubleshooting row sends an operator to fix a failure the scored plan path swallows. prefillprofiles/README.md correctly describes the fallback.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-05",
+      "doc_id": "runbook",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "1. Lab",
+      "verbatim_quote": "| RDMA (`s3-rdma`, NFS over RDMA) | A ConnectX-5+ function in each UVM (SR-IOV VF or passthrough), RoCEv2 to the storage RDMA interfaces |",
+      "why_it_breaks": "NVIDIA's ConnectX-5 user manual states that the ConnectX-5 product line has moved to end-of-life. The '+' still allows later adapters, but the named minimum is an EOL generation and the runbook does not say so.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-06",
+      "doc_id": "runbook",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "2. Install and targets",
+      "verbatim_quote": "| `nfs-rdma` | shared | files, O_DIRECT | `vers=4.2,proto=rdma,port=20049,rsize/wsize=1M,lookupcache=positive,actimeo=1` |",
+      "why_it_breaks": "The target file also mounts with hard. Omitting hard changes whether a stuck NFS server hangs or errors the client, which matters for a scored replay.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-07",
+      "doc_id": "runbook",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "2. Install and targets",
+      "verbatim_quote": "Checks: `./tests/test_e2e.sh` on the controller (the unittest suite, including POSIX and MinIO S3 runs through `bin/aeiou`; MinIO is expected at `~/.local/aeiou-tools/minio`)",
+      "why_it_breaks": "The runbook expects a MinIO binary at a fixed path and gives no install command, checksum, or download URL. Public MinIO archive and current linux-amd64 download URLs checked during this audit returned HTTP 410.",
+      "status": "Verified"
+    },
+    {
+      "id": "RUNBOOK-08",
+      "doc_id": "runbook",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "1. Lab",
+      "verbatim_quote": "| Client UVMs | P x Ubuntu 24.04 LTS (`setup.sh` warns on other versions), each with a vNIC on the storage data network.",
+      "why_it_breaks": "UVM, vNIC, SR-IOV, VF, and RoCEv2 are not expanded.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-01",
+      "doc_id": "lab-validation",
+      "severity": "High",
+      "bucket": "Accuracy & Contradictions",
+      "section": "1. Prerequisites and building aeiou",
+      "verbatim_quote": "export CUFILE_ENV_PATH_JSON=$PWD/kvbench/cuobj.json    # from the repository root",
+      "why_it_breaks": "NVIDIA cuObject getting-started docs say the client does not use CUFILE_ENV_PATH_JSON for configuration-file selection and that applications must use CUOBJ_ENV_PATH_JSON. The lab check can report success while the current client ignores the exported path.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-02",
+      "doc_id": "lab-validation",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "1. Prerequisites and building aeiou",
+      "verbatim_quote": "The script clones aeiou at base commit `fb85f5a6` into `AEIOU_DIR` (default `/workspace/aeiou`) if it is absent, applies the patches, builds `runner/target/release/aeiou` and links (or with `--copy`, copies) it to `bin/aeiou`.",
+      "why_it_breaks": "/workspace/aeiou is a machine-local default, not a path an external clone creates. The build also needs network access to github.com/FileSystemGuy/aeiou. Neither the clone URL nor a non-/workspace default is stated in this section.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-03",
+      "doc_id": "lab-validation",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "1. Prerequisites and building aeiou",
+      "verbatim_quote": "1. Make sure Rust (`cargo`), `cc`/`ar` and `git` are installed.",
+      "why_it_breaks": "Section 3 later requires jq to compare schedule fingerprints. jq is not listed here. setup.sh installs jq on Ubuntu clients, but these commands are written from the repository root and can run before that install.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-04",
+      "doc_id": "lab-validation",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "3. Building client-shape-invariant schedules",
+      "verbatim_quote": "python3 kvbench/schedule.py build \\\n  --trace /data/traces/agentic_lab_2000s.jsonl \\",
+      "why_it_breaks": "The schedule commands require /data/traces/agentic_lab_2000s.jsonl. The runbook never says how to obtain that file.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-05",
+      "doc_id": "lab-validation",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "6. Lab sign-off checklist",
+      "verbatim_quote": "- [ ] `python3 -m unittest discover -s kvbench/tests -p 'test_*.py'` passes on a lab client host\n      (or `kvbench/tests/test_e2e.sh`).",
+      "why_it_breaks": "The end-to-end suite fails if MinIO is missing at ~/.local/aeiou-tools/minio. This runbook never mentions MinIO, so a sign-off agent cannot prepare the dependency from this document.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-06",
+      "doc_id": "lab-validation",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Opening",
+      "verbatim_quote": "This runbook validates standalone kvbench end to end on a lab cluster of `P >= 1` client hosts\n(UVMs; `kvbench/setup.sh` targets Ubuntu 24.04 LTS and warns on other versions).",
+      "why_it_breaks": "UVM, RDMA, and O_DIRECT-related terms are used without expansion.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-07",
+      "doc_id": "lab-validation",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "3. Building client-shape-invariant schedules",
+      "verbatim_quote": "`--nodes P` sets how many physical clients\nexecute the V virtual nodes (default 1 with `--vnodes`)",
+      "why_it_breaks": "The parenthetical is correct for virtual-node mode. The same section's examples always pass --vnodes, so the omitted default of 6 without --vnodes is less harmful here than in the runbook, but an agent copying the flag description still does not learn the per-client default.",
+      "status": "Verified"
+    },
+    {
+      "id": "KIT-01",
+      "doc_id": "kit-readme",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Quick start",
+      "verbatim_quote": "cp cluster.env.example cluster.env && vi cluster.env\n./deploy.sh && ./deploy.sh --rdma          # --rdma only for S3-over-RDMA lab hosts\n./curves.sh s3-rdma s3r                    # storage curve (aeiou ceiling probes)",
+      "why_it_breaks": "This quick start assumes the reader is already inside kvbench/ with cluster.env.example, a built aeiou, and an RDMA-capable lab. It does not mention cloning, building aeiou, or that the example cluster.env defaults SHARED_TARGET to s3-rdma. curves.sh s3-rdma will not run on a plain checkout.",
+      "status": "Verified"
+    },
+    {
+      "id": "KIT-02",
+      "doc_id": "kit-readme",
+      "severity": "High",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Quick start",
+      "verbatim_quote": "Self-test on one machine: `./tests/test_e2e.sh`",
+      "why_it_breaks": "test_e2e.sh requires bin/aeiou and MinIO at ~/.local/aeiou-tools/minio. This README's self-test line mentions neither, so the one-machine path fails for an external reader.",
+      "status": "Verified"
+    },
+    {
+      "id": "KIT-03",
+      "doc_id": "kit-readme",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Environment variables",
+      "verbatim_quote": "| `AEIOU_BIN` | `../bin/aeiou` | aeiou binary |",
+      "why_it_breaks": "runner.py resolves the default binary as the parent of the kvbench directory plus bin/aeiou. That matches a repository checkout. After deploy.sh installs the kit at /opt/kvbench, the same default becomes /opt/bin/aeiou, which deploy does not create.",
+      "status": "Verified"
+    },
+    {
+      "id": "KIT-04",
+      "doc_id": "kit-readme",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Pipeline",
+      "verbatim_quote": "-> analyze.py / score.py / report.py (M1-M5, INVALID vs FAIL, MLPerf-compatible headline metrics)",
+      "why_it_breaks": "The MLPerf-compatible label is not defined here, and ARCHITECTURE_V4.md says the tool has no MLPerf Storage dependency. The compatibility claim is unverified.",
+      "status": "Unverified"
+    },
+    {
+      "id": "KIT-05",
+      "doc_id": "kit-readme",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Opening",
+      "verbatim_quote": "Benchmarks storage as a KV-cache tier for LLM inference, without GPUs.",
+      "why_it_breaks": "KV, LLM, RDMA, and NVMe are not expanded.",
+      "status": "Verified"
+    },
+    {
+      "id": "KIT-06",
+      "doc_id": "kit-readme",
+      "severity": "Low",
+      "bucket": "Copyediting & Structural Hygiene",
+      "section": "Quick start",
+      "verbatim_quote": "BUILD=\"--trace T.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 8 --nodes $P --duration-s 3600 \\",
+      "why_it_breaks": "The placeholder trace name T.jsonl differs from README.md traces/trace.jsonl and DEPLOY.md traces/agentic_lab_2000s.jsonl. None of the three documents says these are the same kind of input or where any of them comes from.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-01",
+      "doc_id": "gpu-profiles",
+      "severity": "High",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "Field table and GPU table",
+      "verbatim_quote": "| `hbm_per_gpu_gib` | GPU memory usable by the runtime (B200/GB200: 180 GiB of 192 GB marketed) |",
+      "why_it_breaks": "NVIDIA's GB200 NVL72 page lists the Grace Blackwell Superchip at 372 GB HBM3E for two GPUs, which is 186 GB per GPU, and the Blackwell datasheet lists GB200 GPU memory as 186 GB HBM3E. The same sentence also applies '192 GB marketed' to GB200. B200 is separately listed by NVIDIA HGX/DGX docs at 180 GB, while some NVIDIA pages still say 192 GB. Using 180 for GB200 understates the official GB200 figure and changes the simulated KV pool.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-02",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Default simulated DRAM table",
+      "verbatim_quote": "| GB200 | 1440.0 (cap) | 180.0 | 1440.0 (cap) |\n| MI325X | 1920.0 (cap) | 240.0 | 1920.0 (cap) |\n| MI350X | 2304.0 (cap) | 288.0 | 2304.0 (cap) |\n| MI355X | 2304.0 (cap) | 288.0 | 2304.0 (cap) |",
+      "why_it_breaks": "The note under the table says (cap) marks combinations where the 75% host-DRAM cap binds. Recomputing from models.py and vnodes.py shows the cap also binds for gpt-oss-120b TP1 on GB200 (180.0), MI325X (240.0), MI350X (288.0), and MI355X (288.0). Those four cells omit (cap). The numeric values match the code.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-03",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "GPU table",
+      "verbatim_quote": "| H100-NVL | 94 | 13.2 | 2048 | HGX H100 NVL: 2 TB system memory |",
+      "why_it_breaks": "The 94 GiB HBM figure matches NVIDIA's H100 NVL product brief (94 GB HBM3). No official NVIDIA page found in this audit names an HGX H100 NVL platform or states 2 TB system memory for an 8-GPU H100 NVL server. The host-DRAM reference is unverified, and the SKU string does not match the public H100 NVL PCIe product description.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "GPU-04",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "GPU table",
+      "verbatim_quote": "| B200 | 180 | 25.2 | 2048 | DGX/HGX B200: 2 TB system memory |",
+      "why_it_breaks": "DGX B200 documentation states 2 TB system memory, configurable to 4 TB, and 1,440 GB GPU memory across 8 GPUs. The HGX H100/H200/B200 reference architecture states a minimum of 1.5 TB system memory, not 2 TB. Labeling the HGX figure as 2 TB is not supported by that reference architecture.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-05",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "GPU table",
+      "verbatim_quote": "| GB200 | 180 | 25.2 | 1920 | 8-GPU GB200 NVL: 4 Grace CPUs x 480 GB LPDDR5X |",
+      "why_it_breaks": "The 480 GB LPDDR5X figure matches the GB200 superchip CPU-memory spec, and 4 x 480 = 1920. NVIDIA's public product names are GB200 NVL72 and GB200 NVL4, not '8-GPU GB200 NVL'. The platform name is not an orderable NVIDIA SKU string.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-06",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Links, Paywalls & Verification Dead Ends",
+      "section": "GPU table and AMD notes",
+      "verbatim_quote": "| MI300X | 192 | 26.9 | 2048 | AMD Instinct Customer Acceptance Guide: MI300X recommended minimum system memory 2.0 TB (https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html); Dell XE9680 32 DIMMs, Lenovo SR685a V3 / Supermicro AS-8125GS-TNMR2 24 DIMMs |",
+      "why_it_breaks": "The AMD 2.0 TB minimum was verified on the linked acceptance-guide page, and MI300X 192 GB HBM3 matches the AMD datasheet. The Dell, Lenovo, and Supermicro DIMM-count claims have no linked public datasheet in this document and were not verified.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "GPU-07",
+      "doc_id": "gpu-profiles",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Opening formulas",
+      "verbatim_quote": "HBM KV per node  = (hbm_per_gpu_gib - weights per GPU - runtime_reserve_per_gpu_gib) x GPUs per node",
+      "why_it_breaks": "HBM, KV, TP, and GCD are used without expansion. The page has a single H1 and no later heading for the DRAM table, which makes pinpoint citation harder for an agent.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-08",
+      "doc_id": "gpu-profiles",
+      "severity": "Low",
+      "bucket": "Copyediting & Structural Hygiene",
+      "section": "Document structure",
+      "verbatim_quote": "# GPU templates",
+      "why_it_breaks": "The only heading is the title. Two large tables and the AMD notes sit under that one heading, so section-level citations cannot distinguish the inventory table from the DRAM results table.",
+      "status": "Verified"
+    },
+    {
+      "id": "PREFILL-01",
+      "doc_id": "prefill-profiles",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Shipped curves",
+      "verbatim_quote": "| `dense-320k_H100_tp8_BF16.json` | **no** | 1,990 | llm-d inference-sim estimate, about 10x too slow, which makes storage look better than it is; replace with a measured long-context curve before scoring dense-320k |",
+      "why_it_breaks": "The shipped JSON uses overhead 0.08 s and 0.0005 s/token, which matches the llm-d 70B H100 TP8 per-token profile (80 ms and 500 us). The llm-d page calls its numbers order-of-magnitude estimates and lists 0.40-0.60 ms/token for that row. The 'about 10x too slow' multiplier is not derived on either page and was not verified against a measured dense-320k curve.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "PREFILL-02",
+      "doc_id": "prefill-profiles",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Shipped curves",
+      "verbatim_quote": "A schedule whose model, GPU and TP have no curve falls back to a linear recompute time at the\nschedule's `prefill_tps` for M1.",
+      "why_it_breaks": "This fallback matches plan.py, which catches a missing curve and uses the schedule prefill_tps. RUNBOOK.md troubleshooting still tells the operator to expect a no-prefill-curve error. The two operator documents disagree about whether a missing curve stops the run.",
+      "status": "Verified"
+    },
+    {
+      "id": "PREFILL-03",
+      "doc_id": "prefill-profiles",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Shipped curves",
+      "verbatim_quote": "| `gpt-oss-120b_H100_tp1_MXFP4.json` | yes | 12,603 | points from measured TTFT at concurrency 1 on 1 GPU: schedules must use `--tp 1` |",
+      "why_it_breaks": "TTFT, TP, and MXFP4 are not expanded. The 12,603 tok/s figure matches 32768 / 2.60 s from the cited Millstone page, which is a third-party benchmark rather than an NVIDIA or OpenAI datasheet.",
+      "status": "Secondary (Millstone AI benchmark)"
+    },
+    {
+      "id": "PREFILL-04",
+      "doc_id": "prefill-profiles",
+      "severity": "Low",
+      "bucket": "Links, Paywalls & Verification Dead Ends",
+      "section": "Shipped curves",
+      "verbatim_quote": "| `mixtral-8x22b_H100_tp8_BF16.json` | yes | 32,768 | parametric, linear, from a batched vLLM run (8 x 8,192 tokens in 2.00 s); no long-context attention term, so it overstates GPU speed at 64k+ (conservative for storage) |",
+      "why_it_breaks": "The markdown table does not link the vLLM comment. The JSON source URL points at a GitHub comment. The public PR page does contain the 2024-10-18 H100 TP8 Mixtral table with 8 prompts of 8192 tokens in 2.00 s, so the 32,768 tok/s arithmetic checks out, but a reader of this README cannot open the citation.",
+      "status": "Verified"
+    },
+    {
+      "id": "PR-01",
+      "doc_id": "aeiou-pr-summary",
+      "severity": "Med",
+      "bucket": "Copyediting & Structural Hygiene",
+      "section": "Header",
+      "verbatim_quote": "- **Branch:** `feat/s3-timeline-cuobj` (local in `/workspace/aeiou`, nothing pushed)",
+      "why_it_breaks": "This is a public repository document, but it describes a local checkout path and an unpushed branch. An external reader cannot find /workspace/aeiou or confirm the branch state from GitHub.",
+      "status": "Verified"
+    },
+    {
+      "id": "PR-02",
+      "doc_id": "aeiou-pr-summary",
+      "severity": "Med",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Verification",
+      "verbatim_quote": "- **Default MinIO `object::` integration tests (`--test-threads=4`):** 22 passed, 0 failed\n- **Default `options::` tests:** 7 passed, 0 failed\n- **Default lib `object::` unit tests:** 7 passed, 0 failed\n- **`--features cuobj` unit tests (`cuobj::tests::*`):** 5 passed, 0 failed\n- **`--features cuobj` integration test (`object::s3_rdma_*`):** 1 passed, 0 failed",
+      "why_it_breaks": "These pass counts were not re-run in this audit, and the MinIO release named in the same section is no longer downloadable from the public archive URL (HTTP 410). An external reader cannot reproduce the verification from the published binary location.",
+      "status": "Unverified"
+    },
+    {
+      "id": "PR-03",
+      "doc_id": "aeiou-pr-summary",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Caveats",
+      "verbatim_quote": "Hardware RDMA data transfer against a live S3/RDMA server + ConnectX NIC requires `libcuobjclient.so.1` and `cufile.json` on a GPU/RDMA node",
+      "why_it_breaks": "The product docs configure cuObject through cuobj.json and CUFILE_ENV_PATH_JSON. This caveat names cufile.json. NVIDIA now documents /etc/cuobj.json and CUOBJ_ENV_PATH_JSON for cuObject configuration. The caveat also says a GPU/RDMA node is required, while kvbench docs say S3 over RDMA lands in host memory and do not state the NVIDIA GPU-driver prerequisite.",
+      "status": "Verified"
+    },
+    {
+      "id": "PR-04",
+      "doc_id": "aeiou-pr-summary",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "Verification",
+      "verbatim_quote": "- **Local MinIO:** `minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z` installed at `~/.local/aeiou-tools/minio`, SHA-256 verified `7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f`.",
+      "why_it_breaks": "The checksum cannot be checked by a new reader because the public MinIO archive URL for that release returned HTTP 410, and the current linux-amd64 MinIO download URL also returned HTTP 410 during this audit.",
+      "status": "Verified"
+    },
+    {
+      "id": "PR-05",
+      "doc_id": "aeiou-pr-summary",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "Commits",
+      "verbatim_quote": "Adds optional Cargo feature `cuobj = [\"object\"]` (OFF by default) with zero new external crates and zero compile-time CUDA dependency.",
+      "why_it_breaks": "RDMA, SigV4, ABI, and CUDA are not expanded. This third_party note is written as an internal patch summary rather than an external getting-started page.",
+      "status": "Verified"
+    },
+    {
+      "id": "PR-06",
+      "doc_id": "aeiou-pr-summary",
+      "severity": "Low",
+      "bucket": "Links, Paywalls & Verification Dead Ends",
+      "section": "Header",
+      "verbatim_quote": "- **Base commit:** `fb85f5a6`",
+      "why_it_breaks": "The base commit is not linked. The commit URL https://github.com/FileSystemGuy/aeiou/commit/fb85f5a6 returned HTTP 200, so the pin is publicly reachable, but this document does not give the reader that URL.",
+      "status": "Verified"
+    }
+  ],
+  "unverified_links": [
+    {
+      "doc_id": "gpu-profiles",
+      "section": "GPU table",
+      "link_text": "Dell XE9680 32 DIMMs",
+      "href": "Dell XE9680 (no URL in document)",
+      "reason_skipped": "OEM server claim has no href; public Dell datasheet was not fetched in this pass."
+    },
+    {
+      "doc_id": "gpu-profiles",
+      "section": "GPU table",
+      "link_text": "Lenovo SR685a V3 / Supermicro AS-8125GS-TNMR2 24 DIMMs",
+      "href": "Lenovo SR685a V3; Supermicro AS-8125GS-TNMR2 (no URL in document)",
+      "reason_skipped": "OEM DIMM-count claims have no href and were not checked against vendor pages."
+    },
+    {
+      "doc_id": "gpu-profiles",
+      "section": "GPU table",
+      "link_text": "Supermicro AS-8126GS-TNMR 24 DIMMs up to 6 TB",
+      "href": "Supermicro AS-8126GS-TNMR (no URL in document)",
+      "reason_skipped": "OEM capacity claim has no href and was not checked against a vendor page."
+    },
+    {
+      "doc_id": "gpu-profiles",
+      "section": "GPU table",
+      "link_text": "HPE ProLiant Compute XD685 24 DIMMs up to 3 TB",
+      "href": "HPE ProLiant Compute XD685 (no URL in document)",
+      "reason_skipped": "OEM capacity claim has no href and was not checked against a vendor page."
+    },
+    {
+      "doc_id": "prefill-profiles",
+      "section": "Shipped curves (citations live in JSON, not this markdown)",
+      "link_text": "vLLM PR 9384 comment",
+      "href": "https://github.com/vllm-project/vllm/pull/9384#issuecomment-2421448973",
+      "reason_skipped": "The comment anchor was fetched via the PR page, which contained the 2.00 s table; the exact comment-id URL was not separately resolved after the GitHub API returned 404."
+    }
+  ]
+}

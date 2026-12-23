@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PATCH_DIR="${REPO_ROOT}/third_party/aeiou-pr"
 BIN_DIR="${REPO_ROOT}/bin"
 
-AEIOU_DIR="${AEIOU_DIR:-/workspace/aeiou}"
+AEIOU_DIR="${AEIOU_DIR:-${REPO_ROOT}/.aeiou-src}"
 AEIOU_REPO="https://github.com/FileSystemGuy/aeiou.git"
 AEIOU_BASE_COMMIT="fb85f5a6"
 WITH_CUOBJ=0
@@ -19,7 +19,7 @@ usage() {
 Usage: scripts/build_aeiou.sh [options]
 
 Options:
-  --aeiou-dir <path>   Path to aeiou checkout (default: /workspace/aeiou; cloned at fb85f5a6 if absent)
+  --aeiou-dir <path>   Path to aeiou checkout (default: <repository>/.aeiou-src; cloned at fb85f5a6 if absent)
   --cuobj              Build with --features cuobj (enables --s3 rdma via runtime dlopen of libcuobjclient.so.1)
   --copy               Copy the built binary into bin/aeiou instead of symlinking
   -h, --help           Show this help
@@ -63,8 +63,12 @@ fi
 # Apply patch series if not already present
 for patch in "${PATCH_DIR}"/000*.patch; do
   [[ -e "${patch}" ]] || continue
-  subj="$(grep -m1 '^Subject:' "${patch}" | sed -E 's/^Subject: (\[PATCH[^]]*\] )?//')"
-  if git -C "${AEIOU_DIR}" log --format=%s -n 20 | grep -Fqx "${subj}"; then
+  # format-patch folds long Subject lines; join the continuation before comparing.
+  subj="$(awk 'BEGIN{p=0} /^Subject:/{sub(/^Subject: /,""); sub(/^\[PATCH[^]]*\] /,""); printf "%s",$0; p=1; next} p && /^[ \t]/{sub(/^[ \t]+/," "); printf "%s",$0; next} p{exit}' "${patch}")"
+  # Compare against a captured log. `grep -q` closes the pipe early, and pipefail would
+  # then treat the already-applied patch as missing.
+  recent_subjects="$(git -C "${AEIOU_DIR}" log --format=%s -n 20)"
+  if grep -Fqx "${subj}" <<<"${recent_subjects}"; then
     echo "[build_aeiou] Patch already applied: ${subj}"
   elif git -C "${AEIOU_DIR}" apply --check "${patch}" 2>/dev/null; then
     echo "[build_aeiou] Applying $(basename "${patch}")..."

@@ -51,7 +51,7 @@ P=${#HOSTS[@]}          # physical client hosts; pass --nodes "$P" when building
 - NFS (Network File System): an export (`NFS_EXPORT`) reachable over RDMA (remote direct memory access, port 20049) and TCP (Transmission Control Protocol), for the `nfs-*` targets.
 - Local tier: an NVMe (non-volatile memory express) filesystem mounted at `/mnt/nvme` on each client host (or change
   `targets/local-nvme.env`).
-- A results directory on a filesystem separate from the POSIX data under test. The default is
+- A results directory on a filesystem separate from the POSIX (local-file interface) data under test. The default is
   `/dev/shm/kvbench-results` (`KVBENCH_RESULTS`).
 
 ## 1. Unpack and configure

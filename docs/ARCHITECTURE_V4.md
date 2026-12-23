@@ -305,7 +305,7 @@ The patches in `third_party/aeiou-pr/` extend upstream aeiou (base commit
   (`.tmp` + rename) becomes one PUT of the final key instead of CopyObject + DELETE. The report
   records `object_direct_put` and `object_copy_objects`.
 - `0003`: optional `--features cuobj` with `--s3 rdma`. A small C shim over `libcuobjclient` is
-  loaded at run time, so default builds need no CUDA. Requests are SigV4-signed (AWS Signature
+  loaded at run time, so default builds need no CUDA (Compute Unified Device Architecture). Requests are SigV4-signed (AWS Signature
   Version 4) with `x-amz-rdma-token`, the `x-amz-rdma-reply` header is checked, there is no TCP
   fallback, and buffers come from registered pools. TCP is the Transmission Control Protocol. kvbench selects the cuObject JSON (JavaScript Object Notation) file
   through `CUOBJ_ENV_PATH_JSON`. NVIDIA's cuObject client notes say the client does not use

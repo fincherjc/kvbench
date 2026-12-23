@@ -181,7 +181,8 @@ add on top of upstream aeiou:
 `scripts/build_aeiou.sh` (add `--cuobj` for S3/RDMA) clones aeiou into `.aeiou-src` if needed,
 applies the patches and installs `bin/aeiou`. Use `--copy` when the binary will be deployed,
 so remote hosts receive a real file rather than a symlink into the build tree. Agents reading
-these docs should fetch the raw Markdown, for example
+these docs should fetch the raw Markdown for the revision they are reading. After that revision
+is on `main`, the default raw URL is
 `https://raw.githubusercontent.com/fincherjc/kvbench/main/README.md`. The repository root
 [`llms.txt`](llms.txt) lists the documentation files.
 

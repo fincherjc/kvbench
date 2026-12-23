@@ -69,7 +69,7 @@ write worker lane) and `--dir-sharding hex2` (default `none`, flat layout).
 | `schedule.py`, `traces.py`, `vnodes.py`, `trace_stats.py` | trace -> per-node schedules; trace adapters; virtual-node topology and DRAM sizing; trace statistics |
 | `plan.py` | schedule -> aeiou timeline AST (POSIX, the local-file interface, and S3, native or staged writes, per-turn groups); `fleet` merges per-client plans |
 | `runner.py` | runs a plan with `bin/aeiou` (`run`, `host`, `ceiling`, `clean`), headroom sampling, fs_separation, audit hashes, clock-offset sample, telemetry |
-| `headroom.py` | client headroom sampler and gates; NTP clock-offset sampling |
+| `headroom.py` | client headroom sampler and gates; NTP (Network Time Protocol) clock-offset sampling |
 | `analyze.py`, `score.py`, `report.py`, `charts.py` | scoring and reports from `telemetry.json` |
 | `models.py`, `prefill.py` | KV geometry and GPU templates; GPU recompute curves (`prefillprofiles/`) |
 | `run.sh`, `sessions.sh`, `sweep.sh`, `curves.sh`, `lib.sh` | controller scripts |
@@ -112,5 +112,5 @@ sections for audit hashes, clock-skew status and the working set (unique vs clon
 kvbench is licensed under the Apache License 2.0 (see [../LICENSE](../LICENSE)). It has no Python
 package dependencies. aeiou is built separately, with the patches in
 [`../third_party/aeiou-pr/`](../third_party/aeiou-pr/PR_SUMMARY.md). The optional cuObject client
-libraries used by `s3-rdma` are NVIDIA proprietary (CUDA Toolkit), are not distributed with
+libraries used by `s3-rdma` are NVIDIA proprietary (CUDA, Compute Unified Device Architecture, Toolkit), are not distributed with
 kvbench, and are needed only on S3-over-RDMA lab hosts.

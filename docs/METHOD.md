@@ -36,7 +36,7 @@ Connector behaviour (`--preset`):
 | Preset | Writes | Like |
 |---|---|---|
 | `write-through` (default) | every new chunk goes to the deep tiers after prefill; in `both`, to local and shared | LMCache |
-| `evict-chain` | deep tiers only see what falls out of the tier above (DRAM -> local -> shared) | tiered block managers such as Dynamo KVBM |
+| `evict-chain` | deep tiers only see what falls out of the tier above (DRAM -> local -> shared) | tiered block managers such as Dynamo KVBM (KV block manager) |
 
 Both promote shared hits into local. `--layer-groups N` splits each chunk into N objects
 (layer-wise transfer, smaller objects). Individual policies can be overridden (`--write-policy`,

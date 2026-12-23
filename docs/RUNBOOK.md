@@ -9,6 +9,8 @@ Clone the public repository before the steps below:
 ```bash
 git clone https://github.com/fincherjc/kvbench.git
 cd kvbench
+# git clone checks out the default branch, main. If the revision you are reading
+# is not on main yet, check out that branch or commit before continuing.
 ```
 
 kvbench does not assume a physical client count. **P** is the number of physical client hosts
@@ -24,8 +26,8 @@ which is also fleet rank 0 and the default aeiou coordinator. Build schedules wi
 | Item | Requirement |
 |---|---|
 | Client UVMs | P x Ubuntu 24.04 LTS (`setup.sh` warns on other versions), each with a vNIC (virtual network interface card) on the storage data network. Ubuntu 24.04 LTS standard security maintenance runs through May 2029 ([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)). Size each one so the clients are not the bottleneck (headroom gates); add hosts rather than changing the workload if they are. `HOSTS[0]` is also the controller |
-| RDMA (`s3-rdma`, NFS over RDMA) | RDMA is remote direct memory access. NFS is the Network File System. A ConnectX-5 or newer function in each UVM (SR-IOV VF: single-root I/O virtualization virtual function, or passthrough), RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces. NVIDIA's ConnectX-5 user manual says the ConnectX-5 product line has moved to end-of-life ([ConnectX-5 manual](https://networking-docs.nvidia.com/connectx5enhw/)); ConnectX-6 or newer meets the cuObject minimum and is not that EOL generation. |
-| Local tier (`local-nvme`) | An NVMe (non-volatile memory express) device per UVM with an XFS filesystem mounted at `/mnt/nvme` |
+| RDMA (`s3-rdma`, NFS over RDMA) | RDMA is remote direct memory access. NFS is the Network File System. A ConnectX-5 or newer function in each UVM (SR-IOV VF: single-root I/O virtualization virtual function, or passthrough), RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces. NVIDIA's ConnectX-5 user manual says the ConnectX-5 product line has moved to end-of-life ([ConnectX-5 manual](https://networking-docs.nvidia.com/connectx5enhw/)); ConnectX-6 or newer meets the cuObject minimum and is not that EOL (end-of-life) generation. |
+| Local tier (`local-nvme`) | An NVMe (non-volatile memory express) device per UVM with an XFS (a Linux filesystem) mounted at `/mnt/nvme` |
 | Shared storage | An S3 (S3-compatible object API) bucket and keys, and/or an NFS export (`NFS_EXPORT`) |
 | Clocks | chrony on every UVM (installed and started by `setup.sh`); clock offsets over 50 ms (`KVBENCH_MAX_CLOCK_SKEW_MS`) make a run INVALID |
 | Results | `KVBENCH_RESULTS` (default `/dev/shm/kvbench-results`) on a filesystem separate from POSIX (local-file interface) data; for multi-host runs it must be shared by every client |
@@ -54,7 +56,7 @@ A **target** is a file in `targets/` that says how to reach one tier: its backen
 | `s3-tcp` | shared | aeiou S3 async, HTTP | `S3_HTTP_ENDPOINT` |
 | `s3-tls` | shared | aeiou S3 async, HTTPS (HTTP over TLS, Transport Layer Security) | `S3_HTTPS_ENDPOINT` |
 | `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `cuobj.json` (`rdma_transport_type` `DC_V1`), selected by `CUOBJ_ENV_PATH_JSON`; point that variable at `cuobj_ext.json` (`EXT_RC_V1`) if the endpoint rejects the `DC_V1` token |
-| `nfs-rdma` | shared | files, O_DIRECT | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0`: every lookup reaches the server |
 | `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |

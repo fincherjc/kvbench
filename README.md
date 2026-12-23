@@ -58,6 +58,9 @@ Install the nightly with `rustup toolchain install nightly-2026-10-15 --profile 
 ```bash
 git clone https://github.com/fincherjc/kvbench.git
 cd kvbench
+# git clone checks out the default branch, main. These steps describe the revision
+# you are reading. If that revision is not on main yet, check out the branch or
+# commit that contains this file before building.
 ./scripts/build_aeiou.sh --copy
 cd kvbench
 cp cluster.env.example cluster.env && vi cluster.env     # HOSTS, S3 endpoints and keys, NFS_EXPORT, targets
@@ -128,7 +131,7 @@ lists them. `SHARED_TARGET` and `LOCAL_TARGET` (in `cluster.env` or on the comma
 | `s3-tcp` | shared | aeiou S3, HTTP | `S3_HTTP_ENDPOINT` |
 | `s3-tls` | shared | aeiou S3, HTTPS | `S3_HTTPS_ENDPOINT` |
 | `s3-rdma` | shared | aeiou `--s3 rdma` (NVIDIA cuObject) | needs an aeiou built with `--features cuobj` and `libcuobjclient.so.1` |
-| `nfs-rdma` | shared | files, O_DIRECT | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0` |
 | `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |

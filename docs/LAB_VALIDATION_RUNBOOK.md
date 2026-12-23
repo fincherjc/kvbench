@@ -6,7 +6,7 @@ versions). Ubuntu 24.04 LTS standard security maintenance runs through May 2029
 ([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)). It covers local NVMe
 (non-volatile memory express), NFS (Network File System) over RDMA (remote direct memory access)
 and TCP (Transmission Control Protocol), S3 (S3-compatible object API) over TCP, and S3 over RDMA.
-POSIX names the local-file interface; `O_DIRECT` opens bypass the page cache. kvbench drives storage only through
+POSIX names the local-file interface; `O_DIRECT` is the open flag that bypasses the page cache. kvbench drives storage only through
 the aeiou binary, which is built with the aeiou patches in `third_party/aeiou-pr/`: S3 timeline
 execution, `--object-direct-put`, and the optional `--features cuobj` S3/RDMA transport.
 
@@ -22,6 +22,8 @@ default coordinator). Examples below that name a specific P are illustrative onl
 ## 1. Prerequisites and building aeiou
 
 Clone `https://github.com/fincherjc/kvbench.git` and work from that repository root.
+`git clone` checks out the default branch, `main`. If the revision you are reading is not on
+`main` yet, check out that branch or commit before continuing.
 On the build host (or each client host):
 
 1. Install the aeiou build tools listed in [../README.md](../README.md): rustup, Rust 1.99.1,

@@ -62,7 +62,7 @@ Request: `{"session", "node", "parent", "start_s", "service_s", "in_tokens", "ou
 | Format | `--trace-format` | Block ids | Timing |
 |---|---|---|---|
 | AIPerf / Mooncake JSON Lines (JSONL; `.gz` accepted) | `aiperf`, `mooncake` | recorded `hash_ids` (per-turn deltas), kept exactly | `timestamp` / `delay`, kept exactly |
-| Azure LLM Inference CSV | `azure` | synthetic, unique per request: the source records no prefix identity | `TIMESTAMP` |
+| Azure LLM Inference CSV (comma-separated values) | `azure` | synthetic, unique per request: the source records no prefix identity | `TIMESTAMP` |
 | ShareGPT JSON / JSONL | `sharegpt` | synthetic, prefix-chained from conversation text; complete blocks only; tokens estimated as chars / 4 (`--chars-per-token`) | none: sessions start at 0, turns spaced by the prefill/decode model |
 | AgentX JSONL | `agentx` | recorded `hash_ids` (whole prompts); `new_blocks` derived; sub-agents become sessions `"<id>/a<n>"` with `node`/`parent` | `t`; delay = `t - (previous t + api_time)` of the same agent |
 | common prompt trace v1 | `prompt-trace` | `blocks` as written; kvbench fields used when present, otherwise `new_blocks` derived | `start_s`, `service_s` |
@@ -198,7 +198,7 @@ the schedule names.
 During a run, `runner.py`:
 
 - passes `--cache direct` when a POSIX target used by the plan has `FS_DIRECT=1` (all shipped
-  POSIX targets do), so every POSIX open uses O_DIRECT;
+  POSIX targets do), so every POSIX open uses O_DIRECT (the open flag that bypasses the page cache);
 - uses `--posix io_uring` when a run mixes POSIX and asynchronous S3 namespaces;
 - always passes `--object-direct-put` for S3 namespaces and `--on-certain-failure continue`, so
   aeiou counts staging would-be drops over the whole replay instead of stopping at the first;

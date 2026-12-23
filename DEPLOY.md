@@ -59,6 +59,8 @@ P=${#HOSTS[@]}          # physical client hosts; pass --nodes "$P" when building
 ```bash
 git clone https://github.com/fincherjc/kvbench.git
 cd kvbench
+# git clone checks out the default branch, main. If the revision you are reading
+# is not on main yet, check out that branch or commit before building.
 ./scripts/build_aeiou.sh --copy          # add --cuobj for s3-rdma
 cd kvbench
 cp cluster.env.example cluster.env && vi cluster.env

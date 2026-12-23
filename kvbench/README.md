@@ -15,7 +15,9 @@ access), or both. kvbench uses only the Python 3 standard library.
 
 ## Quick start
 
-Run from a clone of `https://github.com/fincherjc/kvbench`. Build the driver from the
+Run from a clone of `https://github.com/fincherjc/kvbench`. `git clone` checks out the
+default branch, `main`. If the revision you are reading is not on `main` yet, check out that
+branch or commit first. Build the driver from the
 repository root first: `./scripts/build_aeiou.sh --copy` (add `--cuobj` for `s3-rdma`).
 The build tools are listed in [../README.md](../README.md).
 The example `cluster.env` defaults `SHARED_TARGET` to `s3-rdma`, which needs a reachable S3

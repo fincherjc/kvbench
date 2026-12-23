@@ -1,6 +1,6 @@
 # Prefill curves
 
-How long one GPU server (a TP, tensor-parallel, group) takes to prefill n tokens from scratch.
+How long one GPU server (a TP group; TP is tensor parallel size) takes to prefill n tokens from scratch.
 Used only for gate M1 (the recompute / hydration margin). A curve must match the schedule's
 model, GPU and TP exactly; there is no fallback to another TP.
 

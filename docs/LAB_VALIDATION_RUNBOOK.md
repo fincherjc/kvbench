@@ -70,7 +70,7 @@ Those notes also require CUDA Toolkit 13.1.1 or later and a compatible NVIDIA GP
 
 ## 2. Pre-run per-client ceiling and headroom check
 
-Before running timed KV-cache schedules, check that each of the P client hosts can drive full
+Before running timed KV-cache (key-value cache) schedules, check that each of the P client hosts can drive full
 storage bandwidth without saturating client CPU (p95 <= 70%) or NIC (network interface card; p95 <= 80% of line rate):
 
 ```bash
@@ -154,7 +154,7 @@ Check that `storage_io_fingerprint.sha256` is identical across both shapes befor
 jq '.storage_io_fingerprint, .working_set, .audit' /tmp/sched_p2/summary.json /tmp/sched_p8/summary.json
 ```
 
-Both SHA-256 fingerprints and op counts must match. `schedule_sha256` differs between the two,
+Both SHA-256 (Secure Hash Algorithm 256-bit digest) fingerprints and op counts must match. `schedule_sha256` differs between the two,
 because the node files are split differently; the storage I/O stream does not.
 
 `plan.py compile` without `--node` merges every `node<p>.jsonl` of the schedule, so the

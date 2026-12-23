@@ -148,7 +148,7 @@ shape-invariant workloads.
 
 Local-tier keys: `plan.py` names local objects `v<vnode>_b<block>_s<shard>`, so virtual nodes
 placed on the same host never share local objects. Shared-tier objects are `b<block>_s<shard>`.
-Each tier lives under its own directory (`local/`, `shared/`), so two POSIX tiers can share a
+Each tier lives under its own directory (`local/`, `shared/`), so two POSIX (local-file interface) tiers can share a
 root without colliding.
 
 `schedule.py remap --src DIR --targets N --out DIR` redistributes a shared-tier schedule over a

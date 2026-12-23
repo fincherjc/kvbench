@@ -50,7 +50,7 @@ BPF (Berkeley Packet Filter) object, which needs `nightly-2026-10-15` with the `
 component and `bpf-linker` v0.12.0 on `PATH`. aeiou's `dev.sh` at that commit pins these
 release assets:
 
-- x86_64: [bpf-linker-x86_64-unknown-linux-musl.tar.zst](https://github.com/aya-rs/bpf-linker/releases/download/v0.12.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst), SHA-256 `6789717c8cb6a2a5d920f3b6bfac2bd7efc00f6228ecd149108a99699a75c679`
+- x86_64: [bpf-linker-x86_64-unknown-linux-musl.tar.zst](https://github.com/aya-rs/bpf-linker/releases/download/v0.12.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst), SHA-256 (Secure Hash Algorithm 256-bit digest) `6789717c8cb6a2a5d920f3b6bfac2bd7efc00f6228ecd149108a99699a75c679`
 - aarch64: [bpf-linker-aarch64-unknown-linux-musl.tar.zst](https://github.com/aya-rs/bpf-linker/releases/download/v0.12.0/bpf-linker-aarch64-unknown-linux-musl.tar.zst), SHA-256 `5e201e69dafac7af98f9788f1c68edd5ccc8fa0805093f899bf02bd2947b3935`
 
 Install the nightly with `rustup toolchain install nightly-2026-10-15 --profile minimal --component rust-src`, unpack the matching archive with `zstd`, and put `bpf-linker` on `PATH`. The build also needs network access to clone [FileSystemGuy/aeiou](https://github.com/FileSystemGuy/aeiou).

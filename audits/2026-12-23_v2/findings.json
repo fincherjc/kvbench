@@ -1,0 +1,525 @@
+{
+  "schema_version": "1.0",
+  "audit_date": "2026-12-23",
+  "auth_mode": "logged_out_public",
+  "source_of_truth": "live_html",
+  "check_agent_readiness": true,
+  "include_unverified_links_table": true,
+  "allowed_sources": {
+    "official_public": [
+      "https://ubuntu.com/about/release-cycle",
+      "https://www.nvidia.com/en-us/data-center/gb200-nvl72/",
+      "https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html",
+      "https://docs.nvidia.com/dgx/dgxb300-user-guide/introduction-to-dgxb300.html",
+      "https://docs.nvidia.com/dgx/dgxa100-user-guide/introduction-to-dgxa100.html",
+      "https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html",
+      "https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components",
+      "https://docs.nvidia.com/reference-architectures/hgx-ai-factory/components",
+      "https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html",
+      "https://networking-docs.nvidia.com/connectx5enhw/",
+      "https://www.nvidia.com/en-us/data-center/a100/",
+      "https://www.nvidia.com/en-us/data-center/h100/",
+      "https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/",
+      "https://instinct.docs.amd.com/projects/system-acceptance/en/latest/common/prerequisites.html",
+      "https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi300x.html",
+      "https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi325x.html",
+      "https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi350x.html",
+      "https://instinct.docs.amd.com/projects/system-acceptance/en/latest/gpus/mi355x.html",
+      "https://docs.olcf.ornl.gov/systems/frontier_user_guide.html",
+      "https://docs.sglang.io/docs/advanced_features/hicache_design",
+      "https://docs.nvidia.com/dynamo/v1.4.1/knowledge-base/modular-components/kvbm/overview",
+      "https://static.rust-lang.org/dist/channel-rust-1.99.1.toml",
+      "https://static.rust-lang.org/dist/2026-10-15/channel-rust-nightly.toml"
+    ],
+    "secondary_unofficial": [
+      {
+        "label": "Millstone AI benchmark",
+        "url": "https://www.millstoneai.com/inference-benchmark/gpt-oss-120b-mxfp4-1x-h100-sxm"
+      }
+    ]
+  },
+  "verification_dead_ends": [
+    "GitHub blob HTML-to-Markdown extraction of the audited branch README returned Lines: 0 and an empty source fence. Logged-out raw Markdown for commit 09c9ce51e9bc160eff94231acf98e49df9debf48 matched the local files.",
+    "https://github.com/fincherjc/kvbench/llms.txt and https://raw.githubusercontent.com/fincherjc/kvbench/main/llms.txt returned HTTP 404. The branch raw llms.txt returned HTTP 200. The default branch does not publish this revision until it is merged.",
+    "git clone https://github.com/fincherjc/kvbench.git checks out main. Main README still says the self-test needs MinIO, and main has no llms.txt. The audited docs warn that clone checks out main, but the clone command itself still installs main.",
+    "H100-NVL host DRAM stored figure 2048 is labeled a modeling assumption. No official HGX H100 NVL platform page stating 2 TB system memory was found. NVIDIA documents H100 NVL as a 94GB GPU.",
+    "GH200 host DRAM stored figure 3840 is labeled a modeling assumption of 8 x 480 GB. The Grace Performance Tuning Guide does not define an 8-GPU GH200 server SKU.",
+    "The NVIDIA A100 HTML specifications table states A100 80GB as 80GB HBM2e and does not state the HBM type of A100 40GB. The A100-40 profile records that gap.",
+    "The scored lab walk-through needs an operator-supplied inference trace. The repository ships only kvbench/tests/mini_trace.jsonl.gz.",
+    "dense-320k is documented as an uncalibrated llm-d order-of-magnitude estimate. No measured dense-320k curve is published in this repository.",
+    "The gpt-oss-120b 12,603 tok/s figure matches 32768 / 2.6 s from the Millstone page, which is a third-party benchmark labeled Secondary.",
+    "third_party/aeiou-pr/0001 and 0002 patches still call an upstream test helper named minio. kvbench self-tests do not run those aeiou tests, and the audited product docs no longer require MinIO."
+  ],
+  "agent_readiness_baseline": [
+    {
+      "id": "BASE-01",
+      "severity": "Med",
+      "scope": "GitHub repository docs for fincherjc/kvbench",
+      "issue_type": "Agent-accessibility baseline",
+      "verbatim_quote": "GET https://github.com/fincherjc/kvbench/llms.txt returned HTTP 404. GET https://raw.githubusercontent.com/fincherjc/kvbench/main/llms.txt returned HTTP 404. GET https://raw.githubusercontent.com/fincherjc/kvbench/cursor/kvbench-tier2-doc-audit-72cd/llms.txt returned HTTP 200. Accept: text/markdown on the repository URL still returned content-type text/html.",
+      "why_it_breaks": "The audited revision publishes llms.txt on the branch raw URL, but the repository default URL and the main raw URL still have no agent index. A generic crawler that starts at github.com/fincherjc/kvbench does not receive Markdown content negotiation.",
+      "status": "Verified"
+    },
+    {
+      "id": "BASE-02",
+      "severity": "Med",
+      "scope": "GitHub blob HTML-to-Markdown conversion",
+      "issue_type": "HTML-to-MD conversion loss",
+      "verbatim_quote": "WebFetch of https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/README.md returned Lines: 0 and an empty markdown source fence. The same revision's raw URL returned the README body, including 'aeiou is the only workload driver'.",
+      "why_it_breaks": "An agent that converts the GitHub blob page can receive an empty document even though the logged-out raw Markdown contains the full text. The docs tell agents to fetch raw Markdown, but the blob URL remains the usual human link.",
+      "status": "Verified"
+    },
+    {
+      "id": "BASE-03",
+      "severity": "Low",
+      "scope": "All audited markdown files on the branch",
+      "issue_type": "Native Markdown availability",
+      "verbatim_quote": "raw.githubusercontent.com URLs for commit 09c9ce51e9bc160eff94231acf98e49df9debf48 returned HTTP 200 text/plain for README.md, DEPLOY.md, docs/*.md, kvbench README files, third_party/aeiou-pr/PR_SUMMARY.md, and llms.txt, and each body matched the local file.",
+      "why_it_breaks": "Native Markdown is publicly available for this revision if the fetcher uses the raw URL. GitHub blob pages do not show a Last Updated date or a version-history table.",
+      "status": "Verified"
+    },
+    {
+      "id": "BASE-04",
+      "severity": "Low",
+      "scope": "Diagrams and PDFs",
+      "issue_type": "Diagram fallback and PDF drift",
+      "verbatim_quote": "Audited markdown contains ASCII pipeline and formula fences and no image links. README.md introduces its pipeline with 'The pipeline below is the kvbench data flow, from an inference trace to a scored report'. The repository exposes no PDF of these documents.",
+      "why_it_breaks": "There is no raster diagram whose labels could be lost, and no PDF cover that could drift from the live markdown. The pipeline meaning lives in fenced text that now has a preceding caption sentence.",
+      "status": "Verified"
+    }
+  ],
+  "documents": [
+    {
+      "doc_id": "readme",
+      "title": "kvbench README",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/README.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 14,
+        "tables": 5,
+        "figures": 2
+      },
+      "version_inventory": [
+        {
+          "component": "Rust",
+          "pinned_version": "1.99.1",
+          "official_eol": "channel-rust-1.99.1.toml lists version 1.99.1 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "Rust nightly for BPF",
+          "pinned_version": "nightly-2026-10-15",
+          "official_eol": "dated channel file HTTP 200 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "bpf-linker",
+          "pinned_version": "v0.12.0",
+          "official_eol": "both release archives HTTP 200 and SHA-256 matched the README (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        }
+      ],
+      "link_summary": "Internal relative links resolve. External links checked HTTP 200, including aeiou, rustup, and both bpf-linker archives. bpf-linker SHA-256 values matched."
+    },
+    {
+      "doc_id": "deploy",
+      "title": "Deploying kvbench in the lab",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/DEPLOY.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/DEPLOY.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 14,
+        "tables": 5,
+        "figures": 6
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu client hosts",
+          "pinned_version": "24.04 LTS",
+          "official_eol": "standard support through May 2029 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "CUDA Toolkit for cuObject",
+          "pinned_version": "13.1.1 or later",
+          "official_eol": "cuObject getting-started page states CUDA Toolkit 13.1.1 or later (Verified)",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "Internal links resolve. Ubuntu release cycle, aeiou, and cuObject getting-started URLs returned HTTP 200."
+    },
+    {
+      "doc_id": "architecture",
+      "title": "kvbench architecture",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/docs/ARCHITECTURE_V4.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/docs/ARCHITECTURE_V4.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 9,
+        "tables": 1,
+        "figures": 1
+      },
+      "version_inventory": [
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        }
+      ],
+      "link_summary": "Relative GPU-profile link resolves. aeiou commit URL returned HTTP 200."
+    },
+    {
+      "doc_id": "method",
+      "title": "kvbench method",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/docs/METHOD.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/docs/METHOD.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 19,
+        "tables": 7,
+        "figures": 1
+      },
+      "version_inventory": [],
+      "link_summary": "vLLM PR, Millstone, and llm-d latency-profile URLs returned HTTP 200. The vLLM page contains the H100 TP8 Mixtral 8 x 8192 row at 2.00 s."
+    },
+    {
+      "doc_id": "runbook",
+      "title": "kvbench runbook",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/docs/RUNBOOK.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/docs/RUNBOOK.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 11,
+        "tables": 6,
+        "figures": 7
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu",
+          "pinned_version": "24.04 LTS",
+          "official_eol": "standard security maintenance until May 2029 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "ConnectX",
+          "pinned_version": "ConnectX-5 or newer",
+          "official_eol": "ConnectX-5 product line end-of-life; the runbook states this (Verified)",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "Internal links resolve. Ubuntu and ConnectX-5 URLs returned HTTP 200. NFS mount option strings match the shipped target files, including hard."
+    },
+    {
+      "doc_id": "lab-validation",
+      "title": "Lab Validation Runbook",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/docs/LAB_VALIDATION_RUNBOOK.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/docs/LAB_VALIDATION_RUNBOOK.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 17,
+        "tables": 0,
+        "figures": 10
+      },
+      "version_inventory": [
+        {
+          "component": "Ubuntu",
+          "pinned_version": "24.04 LTS",
+          "official_eol": "standard security maintenance until May 2029 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        }
+      ],
+      "link_summary": "Ubuntu, aeiou, and cuObject URLs returned HTTP 200. Placeholder lab endpoints use angle-bracket hostnames and are not links."
+    },
+    {
+      "doc_id": "kit-readme",
+      "title": "kvbench runnable kit README",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/kvbench/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/kvbench/README.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 10,
+        "tables": 3,
+        "figures": 2
+      },
+      "version_inventory": [],
+      "link_summary": "Internal relative links resolve. No external http links in this file."
+    },
+    {
+      "doc_id": "gpu-profiles",
+      "title": "GPU templates",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/kvbench/gpuprofiles/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/kvbench/gpuprofiles/README.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 8,
+        "tables": 3,
+        "figures": 1
+      },
+      "version_inventory": [
+        {
+          "component": "GB200 HBM",
+          "pinned_version": "186 published GB",
+          "official_eol": "GB200 NVL72 page lists the Grace Blackwell Superchip column as 1 Grace CPU | 2 Blackwell GPU and 372 GB HBM3E; 372/2 = 186 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "B200 HBM",
+          "pinned_version": "180 published GB",
+          "official_eol": "HGX components page lists B200 SXM memory as 180GB HBM3e; DGX B200 lists 1,440 GB across 8 GPUs (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "H100-NVL HBM",
+          "pinned_version": "94 published GB",
+          "official_eol": "NVIDIA H100 page lists GPU Memory 94GB for the second column and prose says H100 NVL bridge uses 188GB HBM3 (Verified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "H100-NVL host DRAM",
+          "pinned_version": "2048 stored",
+          "official_eol": "no official HGX H100 NVL 2 TB platform page found (Unverified)",
+          "secondary_source": ""
+        },
+        {
+          "component": "GH200 host DRAM",
+          "pinned_version": "3840 stored",
+          "official_eol": "Grace guide lists CPU memory up to 480 GB LPDDR5X; 8-GPU SKU not defined (Unverified)",
+          "secondary_source": ""
+        }
+      ],
+      "link_summary": "All cited NVIDIA, AMD, OLCF, and SGLang URLs returned HTTP 200. DRAM table values and (cap) markers matched a recomputation from models.py and vnodes.py, including GB200 1440.0 (cap) / 180.0 (cap) / 1440.0 (cap)."
+    },
+    {
+      "doc_id": "prefill-profiles",
+      "title": "Prefill curves",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/kvbench/prefillprofiles/README.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/kvbench/prefillprofiles/README.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 3,
+        "tables": 1,
+        "figures": 2
+      },
+      "version_inventory": [],
+      "link_summary": "vLLM PR, Millstone, and llm-d latency-profile URLs returned HTTP 200. Mixtral 32,768 tok/s matches 8 x 8192 / 2.00 s. dense-320k JSON uses overhead 0.08 s and 0.0005 s/token, matching the llm-d 70B H100 TP8 per-token profile."
+    },
+    {
+      "doc_id": "aeiou-pr-summary",
+      "title": "aeiou PR summary (third_party)",
+      "canonical_url": "https://github.com/fincherjc/kvbench/blob/cursor/kvbench-tier2-doc-audit-72cd/third_party/aeiou-pr/PR_SUMMARY.md",
+      "full_page_url": "https://raw.githubusercontent.com/fincherjc/kvbench/09c9ce51e9bc160eff94231acf98e49df9debf48/third_party/aeiou-pr/PR_SUMMARY.md",
+      "live_last_updated": "not shown on GitHub blob; branch commit 09c9ce5 at 2026-12-23 8:33 AM ET",
+      "version_history_latest": "none published",
+      "stats": {
+        "headings": 5,
+        "tables": 0,
+        "figures": 1
+      },
+      "version_inventory": [
+        {
+          "component": "aeiou base commit",
+          "pinned_version": "fb85f5a6",
+          "official_eol": "n/a",
+          "secondary_source": "GitHub commit URL HTTP 200 (Verified)"
+        }
+      ],
+      "link_summary": "aeiou repository, commit, and cuObject getting-started URLs returned HTTP 200. The summary no longer cites a MinIO release or unreproducible pass counts."
+    }
+  ],
+  "findings": [
+    {
+      "id": "README-01",
+      "doc_id": "readme",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Quick start",
+      "verbatim_quote": "git clone https://github.com/fincherjc/kvbench.git\ncd kvbench\n# git clone checks out the default branch, main. These steps describe the revision\n# you are reading. If that revision is not on main yet, check out the branch or\n# commit that contains this file before building.",
+      "why_it_breaks": "The clone command checks out main. Main still documents a MinIO self-test and does not contain this revision. The comment warns the reader, but an agent that runs the uncommented commands still builds from main rather than from the audited text.",
+      "status": "Verified"
+    },
+    {
+      "id": "README-02",
+      "doc_id": "readme",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "How it works",
+      "verbatim_quote": "trace (AIPerf/Mooncake, Azure, ShareGPT, AgentX, prompt trace v1)",
+      "why_it_breaks": "AIPerf, Mooncake, ShareGPT, and AgentX are trace-format names used before this file says what each source is. ARCHITECTURE_V4.md describes the adapters, but this README does not expand the names.",
+      "status": "Verified"
+    },
+    {
+      "id": "DEPLOY-01",
+      "doc_id": "deploy",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "1. Unpack and configure",
+      "verbatim_quote": "git clone https://github.com/fincherjc/kvbench.git\ncd kvbench\n# git clone checks out the default branch, main. If the revision you are reading\n# is not on main yet, check out that branch or commit before building.",
+      "why_it_breaks": "The documented clone installs main. Until this revision is merged, main does not contain the deploy layout, CUOBJ_ENV_PATH_JSON handling, or the POSIX-only self-test described here.",
+      "status": "Verified"
+    },
+    {
+      "id": "ARCH-01",
+      "doc_id": "architecture",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "3. GPU-server-scaled, shape-invariant virtual-node tiering",
+      "verbatim_quote": "H100-NVL uses a modeling assumption of 2,048; NVIDIA documents H100 NVL as a 94 GB PCIe GPU, and no official HGX H100 NVL platform page states 2 TB system memory.",
+      "why_it_breaks": "The document discloses that 2,048 is not an official platform figure, but the architecture still lists that stored host-DRAM value for H100-NVL sizing. A logged-out reader cannot confirm the number from a public NVIDIA platform page.",
+      "status": "Unverified"
+    },
+    {
+      "id": "ARCH-02",
+      "doc_id": "architecture",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "5. Execution",
+      "verbatim_quote": "aeiou's answers file (`order/*.answers`: path XXH3-64, issued/done time, op kind, present flag)",
+      "why_it_breaks": "XXH3-64 is used without expansion. A reader cannot tell from this file that it names a 64-bit hash of the object path.",
+      "status": "Verified"
+    },
+    {
+      "id": "ARCH-03",
+      "doc_id": "architecture",
+      "severity": "Low",
+      "bucket": "Undefined Acronyms & Terminology",
+      "section": "2. Normalized trace schema and adapters",
+      "verbatim_quote": "think time after the previous answer, matching AIPerf's `delay` field.",
+      "why_it_breaks": "AIPerf, and later Mooncake, ShareGPT, and AgentX, are used as format names without a one-line expansion of what each source is.",
+      "status": "Verified"
+    },
+    {
+      "id": "METHOD-01",
+      "doc_id": "method",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "Virtual nodes and the DRAM default",
+      "verbatim_quote": "H100-NVL uses a modeling assumption of 2,048, which is not an official NVIDIA HGX H100 NVL platform claim.",
+      "why_it_breaks": "The method discloses the assumption, but H100-NVL sizing still uses 2,048. No official public platform page confirmed that host-DRAM figure.",
+      "status": "Unverified"
+    },
+    {
+      "id": "METHOD-02",
+      "doc_id": "method",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "Virtual nodes and the DRAM default",
+      "verbatim_quote": "The GH200 3,840 figure is a modeling assumption: 8 × the GH200 superchip's up-to-480 GB LPDDR5X capacity.",
+      "why_it_breaks": "The Grace guide supports the up-to-480 GB CPU-memory figure, but it does not define an 8-GPU GH200 server. The 3,840 stored value remains a modeling assumption that a reader cannot confirm as a shipping SKU.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "METHOD-03",
+      "doc_id": "method",
+      "severity": "Low",
+      "bucket": "Links, Paywalls & Verification Dead Ends",
+      "section": "Prefill curves",
+      "verbatim_quote": "Calibrated from a third-party TTFT (time to first token) measurement at concurrency 1 ([Millstone AI benchmark](https://www.millstoneai.com/inference-benchmark/gpt-oss-120b-mxfp4-1x-h100-sxm), Secondary).",
+      "why_it_breaks": "The gpt-oss curve is labeled Secondary. The Millstone page shows TTFT 2.6s at 1 request, and the shipped points file uses prefill_s 2.6 at 32768 tokens. That measurement is not an NVIDIA or OpenAI datasheet.",
+      "status": "Secondary (Millstone AI benchmark)"
+    },
+    {
+      "id": "RUNBOOK-01",
+      "doc_id": "runbook",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Opening",
+      "verbatim_quote": "git clone https://github.com/fincherjc/kvbench.git\ncd kvbench\n# git clone checks out the default branch, main. If the revision you are reading\n# is not on main yet, check out that branch or commit before continuing.",
+      "why_it_breaks": "The runbook clone checks out main. Main does not yet contain this runbook's install, endpoint, or self-test instructions.",
+      "status": "Verified"
+    },
+    {
+      "id": "LAB-01",
+      "doc_id": "lab-validation",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "1. Prerequisites and building aeiou",
+      "verbatim_quote": "Clone `https://github.com/fincherjc/kvbench.git` and work from that repository root.\n`git clone` checks out the default branch, `main`. If the revision you are reading is not on\n`main` yet, check out that branch or commit before continuing.",
+      "why_it_breaks": "Following the clone URL without the extra checkout installs main, which does not contain this lab runbook revision.",
+      "status": "Verified"
+    },
+    {
+      "id": "KIT-01",
+      "doc_id": "kit-readme",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Quick start",
+      "verbatim_quote": "Run from a clone of `https://github.com/fincherjc/kvbench`. `git clone` checks out the\ndefault branch, `main`. If the revision you are reading is not on `main` yet, check out that\nbranch or commit first.",
+      "why_it_breaks": "The kit quick start depends on a clone of the public repository. That clone currently installs main, which does not contain this kit README revision.",
+      "status": "Verified"
+    },
+    {
+      "id": "GPU-01",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "GPU inventory",
+      "verbatim_quote": "| H100-NVL | 94 | 13.2 | 2048 | Modeling assumption: stored figure 2048. NVIDIA documents H100 NVL as a 94 GB PCIe (Peripheral Component Interconnect Express) GPU ([H100 page](https://www.nvidia.com/en-us/data-center/h100/)). No official HGX H100 NVL platform page states 2 TB system memory. |",
+      "why_it_breaks": "The HBM figure matches the public H100 page. The host-DRAM stored figure 2048 is disclosed as a modeling assumption and could not be confirmed from an official platform page.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "GPU-02",
+      "doc_id": "gpu-profiles",
+      "severity": "Med",
+      "bucket": "Versions, SKUs & EOL",
+      "section": "GPU inventory",
+      "verbatim_quote": "Host DRAM 3840 is a modeling assumption: 8 × 480 GB. That guide does not define an 8-GPU GH200 server SKU.",
+      "why_it_breaks": "The 480 GB LPDDR5X figure is on the Grace Performance Tuning Guide. Multiplying it by 8 is disclosed as an assumption, and no official 8-GPU GH200 server SKU was found to confirm 3840.",
+      "status": "Verified / Unverified"
+    },
+    {
+      "id": "GPU-03",
+      "doc_id": "gpu-profiles",
+      "severity": "Low",
+      "bucket": "Accuracy & Contradictions",
+      "section": "Unit convention",
+      "verbatim_quote": "Decimal conversion is not applied. 186 × 10^9 / 2^30 = 173.226 GiB, and 186 × 2^30 bytes is 199.716 GB. Converting only GB200 would break the convention used for the other GPUs.",
+      "why_it_breaks": "The field is named hbm_per_gpu_gib, but the stored values are published GB figures used as capacity inputs. The document states the convention and the exact GiB and GB conversions, so the mismatch is disclosed rather than hidden. An agent that trusts the _gib suffix alone can still treat 186 as GiB.",
+      "status": "Verified"
+    },
+    {
+      "id": "PREFILL-01",
+      "doc_id": "prefill-profiles",
+      "severity": "Low",
+      "bucket": "Links, Paywalls & Verification Dead Ends",
+      "section": "Shipped curves",
+      "verbatim_quote": "| `gpt-oss-120b_H100_tp1_MXFP4.json` | yes | 12,603 | points from measured TTFT (time to first token) at concurrency 1 on 1 GPU: schedules must use `--tp 1`. Source: [Millstone AI benchmark](https://www.millstoneai.com/inference-benchmark/gpt-oss-120b-mxfp4-1x-h100-sxm) (Secondary). MXFP4 is the microscaling 4-bit format named by that page. |",
+      "why_it_breaks": "12,603 matches 32768 / 2.6 s from the Millstone TTFT of 2.6s at 1 request, and the shipped curve stores prefill_s 2.6 at 32768 tokens. The source is a third-party benchmark, which the table labels Secondary.",
+      "status": "Secondary (Millstone AI benchmark)"
+    },
+    {
+      "id": "PREFILL-02",
+      "doc_id": "prefill-profiles",
+      "severity": "Med",
+      "bucket": "Prerequisites & Missing Steps",
+      "section": "Shipped curves",
+      "verbatim_quote": "| `dense-320k_H100_tp8_BF16.json` | **no** | 1,990 | llm-d inference-sim order-of-magnitude estimate ([latency profiles](https://github.com/llm-d/llm-d-inference-sim/blob/main/docs/latency-profiles.md)); not a measurement. Replace with a measured long-context curve before scoring dense-320k. |",
+      "why_it_breaks": "The curve is disclosed as uncalibrated, and the llm-d page says the numbers are order-of-magnitude estimates. A reader still has no measured dense-320k curve in this repository, so M1 for that model cannot be treated as a measured GPU speed.",
+      "status": "Verified"
+    }
+  ],
+  "unverified_links": []
+}

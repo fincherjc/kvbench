@@ -10,3 +10,4 @@ curves/
 .pytest_cache/
 *.log
 bin/
+.aeiou-src/

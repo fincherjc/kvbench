@@ -1,14 +1,14 @@
 {
   "name": "A100-40",
   "vendor": "NVIDIA",
-  "note": "NVIDIA A100 40GB (SXM/PCIe) HBM2",
+  "note": "NVIDIA A100 40GB. DGX A100 320GB lists 320 GB total GPU memory across 8 GPUs; stored figure 40 is 320/8.",
   "hbm_per_gpu_gib": 40.0,
-  "memory": "HBM2",
+  "memory": "not stated on the NVIDIA A100 HTML specifications table",
   "runtime_reserve_per_gpu_gib": 8.0,
   "aliases": [
     "A100 40GB",
     "A100-40GB"
   ],
   "host_dram_gib_per_8gpu": 1024.0,
-  "host_dram_reference": "DGX A100 40GB factory config: 1 TB system memory"
+  "host_dram_reference": "DGX A100 320GB factory config: 1 TB system memory (NVIDIA DGX A100 user guide). NVIDIA A100 page names A100 40GB."
 }

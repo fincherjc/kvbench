@@ -1,0 +1,21 @@
+# kvbench
+
+> Benchmark a storage system as a deep KV-cache tier for LLM inference. aeiou is the only workload driver. Python 3 standard library only.
+
+Agents should fetch raw Markdown. GitHub blob HTML can convert to an empty body. Paths below are relative to this file.
+
+## Docs
+
+- [README](README.md): overview, clone, build, deploy, self-test
+- [DEPLOY](DEPLOY.md): lab deployment
+- [Architecture](docs/ARCHITECTURE_V4.md)
+- [Method](docs/METHOD.md)
+- [Runbook](docs/RUNBOOK.md)
+- [Lab validation](docs/LAB_VALIDATION_RUNBOOK.md)
+- [Kit README](kvbench/README.md)
+- [GPU profiles](kvbench/gpuprofiles/README.md)
+- [Prefill curves](kvbench/prefillprofiles/README.md)
+
+## Third party
+
+- [aeiou patch summary](third_party/aeiou-pr/PR_SUMMARY.md)

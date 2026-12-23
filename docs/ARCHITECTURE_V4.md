@@ -1,17 +1,20 @@
 # kvbench architecture
 
-kvbench benchmarks storage as a deep KV-cache tier for LLM inference. aeiou is the only workload
+kvbench benchmarks storage as a deep KV-cache (key-value cache) tier for LLM (large language
+model) inference. aeiou is the only workload
 driver: kvbench compiles execution plans, `bin/aeiou` runs them and measures every operation, and
-kvbench scores the measurements.
+kvbench scores the measurements. S3 is the S3-compatible object API. RDMA is remote direct
+memory access.
 
 The design rests on these principles:
 
 1. **The workload is fixed; benchmark clients only execute it.** V virtual inference nodes are
    separate from the P physical client hosts that run them.
-2. **Simulated DRAM is sized from the GPU server, not the client.** DRAM per virtual node is
+2. **Simulated DRAM (dynamic random-access memory) is sized from the GPU server, not the client.** DRAM per virtual node is
    `min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)`, following the SGLang
    host-DRAM KV tier default of 2x the GPU KV pool and capped at 75% of the platform's host DRAM
-   (section 3). `--dram-kv-gib` is the only override.
+   (section 3). The GPU KV pool is the simulated HBM (high-bandwidth memory) KV after weights and
+   runtime reserve. SGLang is an LLM serving runtime. `--dram-kv-gib` is the only override.
 3. **Verdict policy lives in kvbench.** kvbench's scorer decides whether a write drop, a miss or a
    client bottleneck makes a run FAIL or INVALID. The aeiou patches in `third_party/aeiou-pr/`
    only add S3 timeline, direct-PUT and S3/RDMA capabilities to aeiou.
@@ -20,14 +23,16 @@ The design rests on these principles:
 
 ## 1. Pipeline
 
+The pipeline below is the kvbench data flow, from a supported trace to a scored report:
+
 ```
 trace (any supported format)
-  -> traces.py        canonical prompt-trace v1 JSONL (+ kvbench extension)
+  -> traces.py        canonical prompt-trace v1 JSON Lines (JSON is JavaScript Object Notation; + kvbench extension)
   -> schedule.py      tier simulation at virtual-node granularity -> node<p>.jsonl per physical host
                       + summary.json (topology, working set, audit hashes, storage_io_fingerprint)
-  -> plan.py          schedule -> aeiou timeline AST (PREFIX.ast.json) + plan (PREFIX.plan.json),
+  -> plan.py          schedule -> aeiou timeline AST (abstract syntax tree; PREFIX.ast.json) + plan (PREFIX.plan.json),
                       one per physical host; plan.py fleet merges them for multi-host runs
-  -> runner.py        bin/aeiou run (POSIX, S3 async|blocking, S3/RDMA), ceiling probe, headroom,
+  -> runner.py        bin/aeiou run (POSIX, the local-file interface; S3 async|blocking; S3/RDMA), ceiling probe, headroom,
                       clock-offset sample, fs_separation -> telemetry.json
   -> score.py         M1-M5 gates, validity checks (headroom, audit hashes, clock skew)
                       -> PASS / FAIL / INVALID (M1 may be unscored)
@@ -39,7 +44,8 @@ across the hosts in `HOSTS` through the helpers in `lib.sh`.
 
 ## 2. Normalized trace schema and adapters
 
-Canonical form: aeiou's common prompt trace v1 (JSON Lines), extended with a `kvbench` object.
+Canonical form: aeiou's common prompt trace v1 (JSON Lines, one JSON object per line), extended
+with a `kvbench` object.
 
 Header: `{"aeiou_prompt_trace": 1, "source", "block_tokens", "blocks": "session"|"trace", "clock": "session"|"trace", "kvbench": {...}}`.
 
@@ -55,7 +61,7 @@ Request: `{"session", "node", "parent", "start_s", "service_s", "in_tokens", "ou
 
 | Format | `--trace-format` | Block ids | Timing |
 |---|---|---|---|
-| AIPerf / Mooncake JSONL (`.gz` accepted) | `aiperf`, `mooncake` | recorded `hash_ids` (per-turn deltas), kept exactly | `timestamp` / `delay`, kept exactly |
+| AIPerf / Mooncake JSON Lines (JSONL; `.gz` accepted) | `aiperf`, `mooncake` | recorded `hash_ids` (per-turn deltas), kept exactly | `timestamp` / `delay`, kept exactly |
 | Azure LLM Inference CSV | `azure` | synthetic, unique per request: the source records no prefix identity | `TIMESTAMP` |
 | ShareGPT JSON / JSONL | `sharegpt` | synthetic, prefix-chained from conversation text; complete blocks only; tokens estimated as chars / 4 (`--chars-per-token`) | none: sessions start at 0, turns spaced by the prefill/decode model |
 | AgentX JSONL | `agentx` | recorded `hash_ids` (whole prompts); `new_blocks` derived; sub-agents become sessions `"<id>/a<n>"` with `node`/`parent` | `t`; delay = `t - (previous t + api_time)` of the same agent |
@@ -64,7 +70,7 @@ Request: `{"session", "node", "parent", "start_s", "service_s", "in_tokens", "ou
 `schedule.py build --trace-format` accepts `auto|aiperf|mooncake|azure|sharegpt|agentx|prompt-trace`
 (default `auto`). With `auto`, AIPerf/Mooncake input is read by `schedule.py`'s own JSONL reader;
 the other formats go through `traces.py`. `traces.py convert` writes the canonical file and
-records the input SHA-256, and `traces.py detect` prints the detected format.
+records the input SHA-256 (Secure Hash Algorithm 256-bit digest), and `traces.py detect` prints the detected format.
 
 Blocks are 512 tokens (`models.TRACE_BLOCK_TOKENS`), matching AIPerf agentic-code `hash_ids`.
 
@@ -76,7 +82,7 @@ Definitions:
   is on when `--vnodes` is given. With `--vnodes`, `--nodes` defaults to 1.
 - **P**: physical client hosts (`--nodes`).
 - **GPU KV pool** per virtual node, `H_v` = `(hbm_per_gpu_gib - weights per GPU - runtime_reserve_per_gpu_gib) x GPUs per node`,
-  or `--hbm-kv-gib`. In virtual-node mode, GPUs per node = `--tp`.
+  or `--hbm-kv-gib`. In virtual-node mode, GPUs per node = `--tp` (tensor parallel size).
 
 Default DRAM:
 
@@ -84,9 +90,13 @@ Default DRAM:
 - usable host DRAM per virtual node = 0.75 x host DRAM per virtual node. This conservative cap
   leaves RAM for the OS, the runtime and I/O buffers.
 - DRAM per node = `min(2 x GPU KV pool, usable host DRAM per virtual node)`.
-- Host DRAM per 8-GPU node: 2,048 GiB on A100-80, H100, H100-NVL, H200, B200, B300 and MI300X;
-  1,920 GiB on GB200; 1,024 GiB on A100-40 and MI250X; 3,840 GiB on GH200; 2,560 GiB on MI325X;
-  3,072 GiB on MI350X and MI355X.
+- Host DRAM stored figure per 8-GPU node: 2,048 on A100-80, H100, H200, B200, B300 and MI300X;
+  1,920 on GB200; 1,024 on A100-40 and MI250X; 3,840 on GH200 (modeling assumption: 8 × the
+  GH200 superchip's up-to-480 GB LPDDR5X figure); 2,560 on MI325X;
+  3,072 on MI350X and MI355X. H100-NVL uses a modeling assumption of 2,048; NVIDIA
+  documents H100 NVL as a 94 GB PCIe GPU, and no official HGX H100 NVL platform page states
+  2 TB system memory. Sources and the GB/TB storage rule are in
+  [kvbench/gpuprofiles/README.md](../kvbench/gpuprofiles/README.md).
 - Examples: Mixtral TP8 on H100 gives 578.7 GiB (2 x the 289.4 GiB GPU KV pool, below the
   1,536 GiB cap). Mixtral TP8 on B200, B300 or MI300X gives 1,536 GiB, where the cap binds.
 
@@ -94,7 +104,7 @@ Override: `--dram-kv-gib` sets DRAM per node explicitly (the only DRAM override)
 
 Simulated DRAM is metadata for the tier simulation only. It never depends on the RAM of the
 physical clients, so small clients run the same GPU-server workload, and `schedule.py` emits no
-client-RAM warning. `HeadroomSampler` monitors real client RAM pressure (swap), CPU and NIC
+client-RAM warning. `HeadroomSampler` monitors real client RAM pressure (swap), CPU and NIC (network interface card)
 headroom at run time.
 
 Other tier rules:
@@ -112,7 +122,7 @@ server with a cache the size of its own RAM, a few large clients and many small 
 simulate different numbers of caches of different sizes. Small caches evict more, and routing
 spreads reuse over more caches, so storage reads and writes would depend on the client shape.
 
-Why this design is invariant: routing, tier capacities and the LRU tier simulation all run over
+Why this design is invariant: routing, tier capacities and the LRU (least recently used) tier simulation all run over
 the V virtual nodes. P only decides which `node<p>.jsonl` file a record is written to. So for a
 fixed (trace, V, GPU server, seed, tiers, policies), every storage lookup, GET, PUT and DELETE
 (time, virtual node, tier, block, bytes) is identical for any P.
@@ -132,8 +142,9 @@ Outputs in virtual-node mode:
 
 Without `--vnodes`, `schedule.py` runs in a per-client mode where each of the `--nodes` clients
 simulates its own share of the fleet (`--hosts`, `--fleet-gpus` or `--gpus-per-node`). In that
-mode the simulated caches depend on the client count, and no fingerprint is written. Use
-`--vnodes` for shape-invariant workloads.
+mode `--nodes` defaults to 6, the simulated caches depend on the client count, and no
+fingerprint is written. With `--vnodes`, `--nodes` defaults to 1. Use `--vnodes` for
+shape-invariant workloads.
 
 Local-tier keys: `plan.py` names local objects `v<vnode>_b<block>_s<shard>`, so virtual nodes
 placed on the same host never share local objects. Shared-tier objects are `b<block>_s<shard>`.
@@ -195,7 +206,7 @@ During a run, `runner.py`:
   `/proc/vmstat`, every 0.5 s);
 - checks that the results directory is on a different filesystem (`st_dev`) from every POSIX data
   directory (`fs_separation`);
-- samples the clock offset against NTP (`chronyc tracking`, else `timedatectl timesync-status`;
+- samples the clock offset against NTP (Network Time Protocol; `chronyc tracking`, else `timedatectl timesync-status`;
   `unavailable` when neither works);
 - decodes per-turn hydration from the measured groups `h<rid>` and per-turn GET answers from
   aeiou's answers file (`order/*.answers`: path XXH3-64, issued/done time, op kind, present flag),
@@ -246,6 +257,7 @@ out on each target, with headroom recorded, so a client limit is not mistaken fo
 Gates, from `telemetry.json` (`score.py`):
 
 - **M5**: p95 hydration of warm turns fetching 8k-64k tokens <= 1,000 ms. Compute-independent.
+  If no warm turn falls in that window, M5 is `n/a` and does not fail the run.
 - **M2**: 1 - aeiou timeline lag p99 / elapsed time >= 0.95 (worst client). A missing lag p99 on a
   replay client makes the run INVALID. Compute-independent.
 - **M3**: aeiou staging would-be drops / (writes + drops) <= 1%. A plan with writes but no staging
@@ -274,7 +286,8 @@ Verdicts:
 2. **FAIL** if the run is valid and storage missed a gate: write drops (M3), read-after-write
    misses (M4), reads not keeping up (M2), resume latency over budget (M5), or recompute margin
    too small (M1).
-3. **PASS** otherwise. An unscored M1 does not fail the run.
+3. **PASS** otherwise. An unscored M1 does not fail the run. An M5 status of `n/a` does not
+   fail the run.
 
 Write drops are classified by kvbench's scorer. aeiou reports a staging overflow (a would-be
 drop) by exiting non-zero; `runner.py` keeps the completed run and its staging telemetry, and the
@@ -283,7 +296,8 @@ INVALID. Client saturation or clock problems are INVALID, never a storage FAIL.
 
 ## 8. aeiou patches kvbench relies on
 
-The patches in `third_party/aeiou-pr/` extend upstream aeiou (base commit `fb85f5a6`):
+The patches in `third_party/aeiou-pr/` extend upstream aeiou (base commit
+[`fb85f5a6`](https://github.com/FileSystemGuy/aeiou/commit/fb85f5a6)):
 
 - `0001`: timeline execution on S3 object namespaces, with the object runtime warmed before the
   timeline starts.
@@ -291,9 +305,10 @@ The patches in `third_party/aeiou-pr/` extend upstream aeiou (base commit `fb85f
   (`.tmp` + rename) becomes one PUT of the final key instead of CopyObject + DELETE. The report
   records `object_direct_put` and `object_copy_objects`.
 - `0003`: optional `--features cuobj` with `--s3 rdma`. A small C shim over `libcuobjclient` is
-  loaded at run time, so default builds need no CUDA. Requests are SigV4-signed with
-  `x-amz-rdma-token`, the `x-amz-rdma-reply` header is checked, there is no TCP fallback, and
-  buffers come from registered pools. It is configured through the endpoint and
-  `CUFILE_ENV_PATH_JSON`.
+  loaded at run time, so default builds need no CUDA. Requests are SigV4-signed (AWS Signature
+  Version 4) with `x-amz-rdma-token`, the `x-amz-rdma-reply` header is checked, there is no TCP
+  fallback, and buffers come from registered pools. TCP is the Transmission Control Protocol. kvbench selects the cuObject JSON (JavaScript Object Notation) file
+  through `CUOBJ_ENV_PATH_JSON`. NVIDIA's cuObject client notes say the client does not use
+  `CUFILE_ENV_PATH_JSON` for configuration-file selection.
 
 Verdict policy is not part of the patches; it stays in kvbench.

@@ -1,7 +1,7 @@
 {
   "name": "H100-NVL",
   "vendor": "NVIDIA",
-  "note": "NVIDIA H100 NVL 94 GiB HBM3",
+  "note": "NVIDIA H100 NVL 94 GB HBM3 published figure, stored in hbm_per_gpu_gib",
   "hbm_per_gpu_gib": 94.0,
   "memory": "HBM3",
   "runtime_reserve_per_gpu_gib": 13.2,
@@ -10,5 +10,5 @@
     "H100NVL"
   ],
   "host_dram_gib_per_8gpu": 2048.0,
-  "host_dram_reference": "HGX H100 NVL: 2 TB system memory"
+  "host_dram_reference": "Modeling assumption: stored figure 2048. NVIDIA documents H100 NVL as a 94 GB PCIe GPU; no official HGX H100 NVL platform page states 2 TB system memory."
 }

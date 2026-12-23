@@ -61,7 +61,7 @@ class TestProfiles(unittest.TestCase):
             self.assertTrue(g["host_dram_reference"], name)
         self.assertEqual(gpus["B200"]["hbm_per_gpu_gib"], 180.0)
         self.assertEqual(gpus["B200"]["runtime_reserve_per_gpu_gib"], 25.2)
-        self.assertEqual(gpus["GB200"]["hbm_per_gpu_gib"], 180.0)
+        self.assertEqual(gpus["GB200"]["hbm_per_gpu_gib"], 186.0)
 
 
 class TestDramDefault(unittest.TestCase):

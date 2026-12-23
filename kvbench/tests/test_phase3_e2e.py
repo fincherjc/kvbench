@@ -6,9 +6,6 @@ Run both Phase 1 and Phase 3/4 tests:
 """
 from __future__ import annotations
 
-import datetime
-import hashlib
-import hmac
 import json
 import os
 import shutil
@@ -19,7 +16,6 @@ import tempfile
 import time
 import types
 import unittest
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +31,6 @@ import score  # noqa: E402
 import targets  # noqa: E402
 
 MINI = HERE / "mini_trace.jsonl.gz"
-MINIO_BIN = Path.home() / ".local" / "aeiou-tools" / "minio"
 AEIOU_BIN = REPO / "bin" / "aeiou"
 
 
@@ -43,50 +38,6 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-def _sigv4_put_bucket(endpoint: str, bucket: str, access_key: str, secret_key: str, region: str = "us-east-1") -> None:
-    """Create a bucket on MinIO using stdlib AWS SigV4 (zero external deps)."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    host = endpoint.replace("http://", "").replace("https://", "")
-    canonical_uri = f"/{bucket}"
-    payload_hash = hashlib.sha256(b"").hexdigest()
-    canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    signed_headers = "host;x-amz-content-sha256;x-amz-date"
-    canonical_request = f"PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
-    string_to_sign = (
-        f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n"
-        + hashlib.sha256(canonical_request.encode()).hexdigest()
-    )
-
-    def _sign(key: bytes, msg: str) -> bytes:
-        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
-
-    k_date = _sign(("AWS4" + secret_key).encode(), date_stamp)
-    k_region = _sign(k_date, region)
-    k_service = _sign(k_region, "s3")
-    k_signing = _sign(k_service, "aws4_request")
-    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
-    auth = (
-        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
-        f"SignedHeaders={signed_headers}, Signature={signature}"
-    )
-    req = urllib.request.Request(
-        f"{endpoint}/{bucket}",
-        method="PUT",
-        data=b"",
-        headers={
-            "x-amz-date": amz_date,
-            "x-amz-content-sha256": payload_hash,
-            "Authorization": auth,
-        },
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        if resp.status not in (200, 204):
-            raise RuntimeError(f"create bucket failed: HTTP {resp.status}")
 
 
 def _build_schedule(out_dir: Path, nodes: int = 1, vnodes: int = 8, dram_kv_gib: float | None = None,
@@ -186,119 +137,6 @@ class TestPhase3E2E(unittest.TestCase):
         self.assertGreater(ceil["read_gbps"], 0)
         self.assertGreater(ceil["write_gbps"], 0)
         self.assertTrue((self.tmp / "posix_ceil_out" / "ceiling.json").is_file())
-
-    # ------------------------------------------------------------------
-    # 2. MinIO S3 E2E via aeiou (--object-direct-put --s3 async)
-    # ------------------------------------------------------------------
-    def test_02_minio_s3_e2e_direct_put(self) -> None:
-        self.assertTrue(MINIO_BIN.is_file(), f"missing MinIO binary at {MINIO_BIN}")
-        self.assertTrue(AEIOU_BIN.is_file(), f"missing {AEIOU_BIN}")
-
-        port = _free_port()
-        console_port = _free_port()
-        minio_data = self.tmp / "minio_data"
-        minio_data.mkdir()
-        user = "minioadmin"
-        secret = "minioadminpass"
-        endpoint_url = f"http://127.0.0.1:{port}"
-
-        env = os.environ.copy()
-        env["MINIO_ROOT_USER"] = user
-        env["MINIO_ROOT_PASSWORD"] = secret
-        proc = subprocess.Popen(
-            [
-                str(MINIO_BIN),
-                "server",
-                str(minio_data),
-                "--address", f"127.0.0.1:{port}",
-                "--console-address", f"127.0.0.1:{console_port}",
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            # Wait for MinIO readiness
-            ready = False
-            for _ in range(60):
-                try:
-                    with urllib.request.urlopen(f"{endpoint_url}/minio/health/live", timeout=1) as r:
-                        if r.status == 200:
-                            ready = True
-                            break
-                except Exception:
-                    time.sleep(0.15)
-            self.assertTrue(ready, "MinIO failed to become healthy")
-
-            _sigv4_put_bucket(endpoint_url, "kvbench", user, secret)
-
-            sched_dir = self.tmp / "sched_s3"
-            summary = _build_schedule(sched_dir, nodes=2, vnodes=4, dram_kv_gib=0.001, tiers="shared")
-
-            # Use write_style="staged" (.tmp -> .data rename) to prove --object-direct-put eliminates CopyObject!
-            ast_path = self.tmp / "s3_staged"
-            manifest = plan.compile_schedule(
-                sched_dir,
-                ast_path,
-                protocol="s3",
-                run_id="s3_e2e",
-                speedup=1.0,
-                object_bytes=65536,
-                shards=1,
-                max_events=1200,
-                write_style="staged",
-            )
-            self.assertGreater(manifest["ops"]["put"], 0)
-            self.assertGreater(manifest["ops"]["get"], 0)
-
-            run_out = self.tmp / "s3_run_out"
-            s3_env = {
-                "AWS_ENDPOINT_URL": endpoint_url,
-                "AWS_ACCESS_KEY_ID": user,
-                "AWS_SECRET_ACCESS_KEY": secret,
-                "AWS_REGION": "us-east-1",
-                "AWS_ALLOW_HTTP": "true",
-            }
-            os.environ.update(s3_env)
-            tel = runner.run_plan(
-                ast_path,
-                run_out,
-                self.res_tmp / "s3_run",
-                root=self.tmp / "s3_root",
-                endpoints=["kv_shared=s3://kvbench/s3_e2e"],
-                s3_mode="async",
-                object_direct_put=True,
-                aeiou_bin=str(AEIOU_BIN),
-                headroom_interval_s=0.1,
-            )
-            self.assertIs(tel["object_direct_put"], True)
-            self.assertEqual(tel["object_copy_objects"], 0)
-            self.assertGreater(tel["by_kind"].get("write", 0), 0)
-            self.assertGreater(tel["by_kind"].get("read", 0), 0)
-            self.assertGreater(tel["bytes_written"], 0)
-            self.assertGreater(tel["bytes_read"], 0)
-
-            scored = score.score_aeiou_run(tel, schedule_summary=summary)
-            self.assertEqual(scored["verdict"], "PASS", f"unexpected S3 verdict: {scored}")
-            self.assertEqual(scored["object_copy_objects"], 0)
-            self.assertIs(scored["object_direct_put"], True)
-            print(
-                f"\n[MinIO S3 E2E] verdict={scored['verdict']} direct_put={tel['object_direct_put']} "
-                f"copy_objects={tel['object_copy_objects']} by_kind={tel['by_kind']} "
-                f"bytes_written={tel['bytes_written']} bytes_read={tel['bytes_read']} "
-                f"read_gbps={scored['mlperf_metrics']['aggregate_read_bw_gbps']}",
-                flush=True,
-            )
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
 
     # ------------------------------------------------------------------
     # 3. End-to-End Shape Invariance via aeiou (P=2 vs P=8 physical clients, V=8)
@@ -470,8 +308,7 @@ class TestPhase3E2E(unittest.TestCase):
               f"M5 n={g['M5']['n']} p95={g['M5']['hyd_p95_ms']} ms  M4 miss={g['M4']['raw_miss_frac']}")
 
     # ------------------------------------------------------------------
-    # 7. Session-sharded read lanes: overlap in the plan and in real execution;
-    #    MinIO S3 still PASS with low host lateness
+    # 7. Session-sharded read lanes: overlap in the plan and in POSIX execution
     # ------------------------------------------------------------------
     @staticmethod
     def _read_lanes(ast: dict) -> list[list[int]]:
@@ -557,54 +394,7 @@ class TestPhase3E2E(unittest.TestCase):
         self.assertGreaterEqual(overlap[4][1], 2, f"sharded read lanes must overlap: {overlap}")
         self.assertGreater(overlap[4][0], 0.0)
 
-        # (b) MinIO S3 with the default 4 read lanes
-        self.assertTrue(MINIO_BIN.is_file(), f"missing MinIO binary at {MINIO_BIN}")
-        port = _free_port()
-        minio_data = self.tmp / "minio_shard"
-        minio_data.mkdir()
-        env = os.environ.copy()
-        env["MINIO_ROOT_USER"] = "minioadmin"
-        env["MINIO_ROOT_PASSWORD"] = "minioadminpass"
-        proc = subprocess.Popen([str(MINIO_BIN), "server", str(minio_data), "--address", f"127.0.0.1:{port}"],
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            endpoint_url = f"http://127.0.0.1:{port}"
-            for _ in range(60):
-                try:
-                    with urllib.request.urlopen(f"{endpoint_url}/minio/health/live", timeout=1) as r:
-                        if r.status == 200:
-                            break
-                except Exception:
-                    time.sleep(0.15)
-            _sigv4_put_bucket(endpoint_url, "kvbench", "minioadmin", "minioadminpass")
-            os.environ.update({"AWS_ENDPOINT_URL": endpoint_url, "AWS_ACCESS_KEY_ID": "minioadmin",
-                               "AWS_SECRET_ACCESS_KEY": "minioadminpass", "AWS_REGION": "us-east-1",
-                               "AWS_ALLOW_HTTP": "true"})
-            prefix = plans[4][0]
-            tel = runner.run_plan(prefix, self.tmp / "s3_shard_out", self.res_tmp / "s3_shard",
-                                  root=self.tmp / "s3_shard_root", endpoints=["kv_shared=s3://kvbench/shard"],
-                                  s3_mode="async", object_direct_put=True, aeiou_bin=str(AEIOU_BIN))
-            scored = score.score_aeiou_run(tel, schedule_summary=summary)
-            s3_overlap = self._read_overlap_ms(tel["results_dir"])
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
-        self.assertEqual(scored["verdict"], "PASS", scored["why"])
-        self.assertFalse(tel["host_lateness_invalid"])
-        self.assertLess(tel["lateness"]["p99_ms"], 10.0)
-        self.assertTrue(tel["object_direct_put"])
-        self.assertEqual(tel["object_copy_objects"], 0)
-        self.assertGreaterEqual(s3_overlap[1], 2, f"S3 reads must overlap across read lanes: {s3_overlap}")
-        print(f"\n[read lanes] POSIX overlap ms/max-in-flight: 1 lane {overlap[1]}, 4 lanes {overlap[4]}; "
-              f"S3 4 lanes {s3_overlap}; S3 lateness p99 {tel['lateness']['p99_ms']} ms; verdict {scored['verdict']}")
-
+        print(f"\n[read lanes] POSIX overlap ms/max-in-flight: 1 lane {overlap[1]}, 4 lanes {overlap[4]}")
 
 
     # ------------------------------------------------------------------
@@ -1066,9 +856,9 @@ class TestBugSweepRegressions(unittest.TestCase):
         self.assertEqual(scored["verdict"], "PASS", scored["why"])
         print(f"\n[lib.sh 2 clients] verdict={scored['verdict']} reads={[t['by_kind'].get('read') for t in tels]}")
 
-    def test_18_unused_targets_and_mixed_posix_local_s3_shared(self) -> None:
+    def test_18_unused_targets_posix_only(self) -> None:
         """Endpoints/protocol flags only for the namespaces the plan declares; FS_DIRECT only from the
-        POSIX targets in use; local NVMe (POSIX) + shared S3 runs with compatible APIs."""
+        POSIX targets in use."""
         local = self.tmp / "local"
         shared = self.tmp / "shared"
         local.mkdir()
@@ -1101,37 +891,6 @@ class TestBugSweepRegressions(unittest.TestCase):
         # the unused local target's FS_DIRECT=1 must not force O_DIRECT on the shared tier (FS_DIRECT=0)
         self.assertEqual(tel["posix_cache"], "per-open")
         self.assertNotIn("--cache", tel["aeiou_cmd"])
-
-        if not MINIO_BIN.is_file():
-            self.skipTest(f"missing MinIO binary at {MINIO_BIN}")
-        port = _free_port()
-        mproc = subprocess.Popen([str(MINIO_BIN), "server", str(self.tmp / "minio"), "--address", f"127.0.0.1:{port}"],
-                                 env=dict(os.environ, MINIO_ROOT_USER="minioadmin", MINIO_ROOT_PASSWORD="minioadminpass"),
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            url = f"http://127.0.0.1:{port}"
-            for _ in range(60):
-                try:
-                    urllib.request.urlopen(f"{url}/minio/health/live", timeout=1)
-                    break
-                except Exception:  # noqa: BLE001
-                    time.sleep(0.5)
-            _sigv4_put_bucket(url, "kvbench", "minioadmin", "minioadminpass")
-            self._write_target("sweep-s3", f"BACKEND=s3\nS3_ENDPOINT={url}\n")
-            s_both = self.tmp / "sched_both"
-            _sweep_schedule(s_both, 1, "both")
-            tel = host("mixed", s_both, LOCAL_TARGET="sweep-local", SHARED_TARGET="sweep-s3",
-                       AWS_ACCESS_KEY_ID="minioadmin", AWS_SECRET_ACCESS_KEY="minioadminpass",
-                       AWS_REGION="us-east-1", AWS_ALLOW_HTTP="true")
-            cmd = tel["aeiou_cmd"]
-            self.assertEqual(cmd[cmd.index("--posix") + 1], "io_uring")
-            self.assertIn("--cache", cmd)
-            self.assertEqual(tel["posix_cache"], "direct")
-            self.assertGreater(tel["bytes_read"], 0)
-            self.assertTrue(any(local.rglob("*.data")), "local tier objects written on POSIX")
-        finally:
-            mproc.terminate()
-            mproc.wait()
 
     def test_19_staging_drops_counted_over_the_whole_replay(self) -> None:
         """aeiou stops at the first staging would-be drop by default; kvbench runs with

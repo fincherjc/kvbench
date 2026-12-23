@@ -16,8 +16,8 @@ Lanes (open loop)
 
   Writes stay on one lane. One lane per session for reads and writes made many lanes touch the
   same objects, and on S3 host lateness p99 rose past aeiou's 10 ms validity limit (12-21 ms).
-  Measured on the MinIO test: sharding reads and writes per session gives p99 3-8 ms at 3-8
-  shards; sharding only reads keeps p99 at about 12 us even with one read lane per session.
+  Sharding reads and writes per session raises host lateness; sharding only reads keeps
+  host lateness low even with one read lane per session.
 
 Objects
   one object = one chunk of one TP rank; a block = objects_per_block_per_rank x tp objects

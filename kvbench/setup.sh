@@ -19,10 +19,29 @@ if [ "$HERE" != "$DIR" ]; then
   rsync -a --exclude 'cuobj*.json' --exclude cufile.json "$HERE"/ "$DIR"/
   for f in "$HERE"/cuobj*.json "$HERE"/cufile.json; do [ -f "$DIR/$(basename "$f")" ] || cp "$f" "$DIR"/; done
 fi
+# Sibling paths the kit expects: <parent>/bin/aeiou, <parent>/scripts, <parent>/third_party.
+# runner.py resolves the default aeiou binary as the parent of the kvbench directory plus bin/aeiou.
+PARENT=$(dirname "$DIR")
+SRC_ROOT=$(cd "$HERE/.." && pwd)
+if [ "$SRC_ROOT" != "$PARENT" ]; then
+  for d in bin scripts third_party; do
+    if [ -d "$SRC_ROOT/$d" ]; then
+      mkdir -p "$PARENT/$d"
+      rsync -a "$SRC_ROOT/$d"/ "$PARENT/$d"/
+    fi
+  done
+fi
 # kvbench itself is pure Python 3 standard library; the only runtime dependency is the aeiou binary.
-if [ ! -x "$DIR/../bin/aeiou" ] && [ ! -x "$HERE/../bin/aeiou" ]; then
+if [ ! -x "$PARENT/bin/aeiou" ] && [ ! -x "$SRC_ROOT/bin/aeiou" ]; then
   echo "building aeiou (Rust toolchain required)"
-  bash "$HERE/../scripts/build_aeiou.sh" || echo "WARN: build aeiou with scripts/build_aeiou.sh"
+  bash "$SRC_ROOT/scripts/build_aeiou.sh" --copy || echo "WARN: build aeiou with scripts/build_aeiou.sh"
+  if [ -x "$SRC_ROOT/bin/aeiou" ] && [ "$SRC_ROOT" != "$PARENT" ]; then
+    mkdir -p "$PARENT/bin"
+    cp -f "$SRC_ROOT/bin/aeiou" "$PARENT/bin/aeiou"
+  fi
+fi
+if [ -x "$PARENT/bin/aeiou" ]; then
+  chown "${SUDO_USER:-root}" "$PARENT/bin/aeiou" || true
 fi
 
 # Network and client tuning for high-concurrency large-object I/O.
@@ -43,5 +62,5 @@ cat >/etc/security/limits.d/90-kvbench.conf <<'EOF'
 EOF
 
 chown -R "${SUDO_USER:-root}" "$DIR"
-echo "setup complete: $DIR  (python: $(python3 -V))"
+echo "setup complete: $DIR  (python: $(python3 -V); aeiou: $PARENT/bin/aeiou)"
 chronyc tracking | grep -E 'System time|Leap'

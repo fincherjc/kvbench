@@ -1,11 +1,18 @@
 # kvbench runbook: P client hosts (any P >= 1), Ubuntu 24.04
 
-From empty VMs to a scored answer. What the numbers mean is in [METHOD.md](METHOD.md); the
+From empty VMs (virtual machines) to a scored answer for a KV-cache (key-value cache) storage test. What the numbers mean is in [METHOD.md](METHOD.md); the
 128-GPU lab walk-through is [../DEPLOY.md](../DEPLOY.md); the architecture is in
 [ARCHITECTURE_V4.md](ARCHITECTURE_V4.md).
 
+Clone the public repository before the steps below:
+
+```bash
+git clone https://github.com/fincherjc/kvbench.git
+cd kvbench
+```
+
 kvbench does not assume a physical client count. **P** is the number of physical client hosts
-(UVMs) listed in `HOSTS` in `cluster.env`, and **V** is the number of virtual inference nodes
+(UVMs: the lab's Ubuntu virtual machines) listed in `HOSTS` in `cluster.env`, and **V** is the number of virtual inference nodes
 (`--vnodes V`), the simulated GPU fleet. Any `P >= 1` hosts can drive any V without changing the
 simulated workload (shape invariance): virtual node v runs on host `v % P`, and the storage I/O
 stream and its `storage_io_fingerprint` are the same for every P. The controller is `HOSTS[0]`,
@@ -16,23 +23,28 @@ which is also fleet rank 0 and the default aeiou coordinator. Build schedules wi
 
 | Item | Requirement |
 |---|---|
-| Client UVMs | P x Ubuntu 24.04 LTS (`setup.sh` warns on other versions), each with a vNIC on the storage data network. Size each one so the clients are not the bottleneck (headroom gates); add hosts rather than changing the workload if they are. `HOSTS[0]` is also the controller |
-| RDMA (`s3-rdma`, NFS over RDMA) | A ConnectX-5+ function in each UVM (SR-IOV VF or passthrough), RoCEv2 to the storage RDMA interfaces |
-| Local tier (`local-nvme`) | An NVMe device per UVM with a filesystem (XFS) mounted at `/mnt/nvme` |
-| Shared storage | An S3 bucket and keys, and/or an NFS export (`NFS_EXPORT`) |
+| Client UVMs | P x Ubuntu 24.04 LTS (`setup.sh` warns on other versions), each with a vNIC (virtual network interface card) on the storage data network. Ubuntu 24.04 LTS standard security maintenance runs through May 2029 ([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)). Size each one so the clients are not the bottleneck (headroom gates); add hosts rather than changing the workload if they are. `HOSTS[0]` is also the controller |
+| RDMA (`s3-rdma`, NFS over RDMA) | RDMA is remote direct memory access. NFS is the Network File System. A ConnectX-5 or newer function in each UVM (SR-IOV VF: single-root I/O virtualization virtual function, or passthrough), RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces. NVIDIA's ConnectX-5 user manual says the ConnectX-5 product line has moved to end-of-life ([ConnectX-5 manual](https://networking-docs.nvidia.com/connectx5enhw/)); ConnectX-6 or newer meets the cuObject minimum and is not that EOL generation. |
+| Local tier (`local-nvme`) | An NVMe (non-volatile memory express) device per UVM with an XFS filesystem mounted at `/mnt/nvme` |
+| Shared storage | An S3 (S3-compatible object API) bucket and keys, and/or an NFS export (`NFS_EXPORT`) |
 | Clocks | chrony on every UVM (installed and started by `setup.sh`); clock offsets over 50 ms (`KVBENCH_MAX_CLOCK_SKEW_MS`) make a run INVALID |
-| Results | `KVBENCH_RESULTS` (default `/dev/shm/kvbench-results`) on a filesystem separate from POSIX data; for multi-host runs it must be shared by every client |
-| aeiou | `bin/aeiou` at the repository root, built with `scripts/build_aeiou.sh` (add `--cuobj` for `s3-rdma`) |
+| Results | `KVBENCH_RESULTS` (default `/dev/shm/kvbench-results`) on a filesystem separate from POSIX (local-file interface) data; for multi-host runs it must be shared by every client |
+| aeiou | `bin/aeiou` at the repository root, built with `scripts/build_aeiou.sh` (add `--cuobj` for `s3-rdma`). Build tools are listed in [../README.md](../README.md). |
 
 ## 2. Install and targets
+
+Build `bin/aeiou` on the controller first (`../scripts/build_aeiou.sh --copy` from `kvbench/`,
+or `scripts/build_aeiou.sh --copy` from the repository root). Then:
 
 ```bash
 cd kvbench
 cp cluster.env.example cluster.env && vi cluster.env   # HOSTS, endpoints, keys, NFS_EXPORT, SHARED/LOCAL_TARGET
-./deploy.sh            # packages, aeiou (if bin/aeiou is missing), sysctls on every host in HOSTS
+./deploy.sh            # packages, sysctls, and bin/aeiou plus scripts/ and third_party/ beside /opt/kvbench
 ./deploy.sh --rdma     # cuObject client runtime for s3-rdma
 python3 targets.py     # list targets
 ```
+
+If `S3_RDMA_ENDPOINT` is unset, `s3-rdma` uses `S3_HTTP_ENDPOINT`.
 
 A **target** is a file in `targets/` that says how to reach one tier: its backend (`s3`,
 `s3rdma` or `fs`, all executed by aeiou) and its settings. Shipped targets:
@@ -40,10 +52,10 @@ A **target** is a file in `targets/` that says how to reach one tier: its backen
 | Target | Tier | Backend | Notes |
 |---|---|---|---|
 | `s3-tcp` | shared | aeiou S3 async, HTTP | `S3_HTTP_ENDPOINT` |
-| `s3-tls` | shared | aeiou S3 async, HTTPS | `S3_HTTPS_ENDPOINT` |
-| `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `cuobj.json` (DC transport); set `CUFILE_ENV_PATH_JSON` to `cuobj_ext.json` for RC |
-| `nfs-rdma` | shared | files, O_DIRECT | `vers=4.2,proto=rdma,port=20049,rsize/wsize=1M,lookupcache=positive,actimeo=1` |
-| `nfs-tcp` | shared | files, O_DIRECT | same with `proto=tcp,nconnect=16` |
+| `s3-tls` | shared | aeiou S3 async, HTTPS (HTTP over TLS, Transport Layer Security) | `S3_HTTPS_ENDPOINT` |
+| `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `cuobj.json` (`rdma_transport_type` `DC_V1`), selected by `CUOBJ_ENV_PATH_JSON`; point that variable at `cuobj_ext.json` (`EXT_RC_V1`) if the endpoint rejects the `DC_V1` token |
+| `nfs-rdma` | shared | files, O_DIRECT | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0`: every lookup reaches the server |
 | `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |
 | `local-nvme` | local | files, O_DIRECT | per server; not shared; `/mnt/nvme/kvbench` |
@@ -60,9 +72,8 @@ A mount point that is already mounted is left as it is. The cached and uncached 
 the same mount points (`/mnt/kv-nfs-rdma`, `/mnt/kv-nfs-tcp`), so unmount before switching
 between them.
 
-Checks: `./tests/test_e2e.sh` on the controller (the unittest suite, including POSIX and MinIO S3
-runs through `bin/aeiou`; MinIO is expected at `~/.local/aeiou-tools/minio`), and, for RDMA,
-`ibv_devinfo` on each client.
+Checks: `./tests/test_e2e.sh` on the controller (the unittest suite, including POSIX runs
+through `bin/aeiou`), and, for RDMA, `ibv_devinfo` on each client.
 
 ## 3. Storage curves (every target, before any run)
 
@@ -74,7 +85,7 @@ runs through `bin/aeiou`; MinIO is expected at `~/.local/aeiou-tools/minio`), an
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `OBJECT_BYTES` | 7340032 | object size of each GET/PUT (7 MiB = one Mixtral TP8 object) |
+| `OBJECT_BYTES` | 7340032 | object size of each GET/PUT (7 MiB = one Mixtral TP8 object; TP8 means tensor parallel size 8) |
 | `WIDTHS` | `8,16,32,64,128` | in-flight widths, one ceiling probe each, per host |
 | `COUNT` | 256 | objects per probe, per host |
 
@@ -85,10 +96,16 @@ add client hosts.
 
 ## 4. Schedules (session mode)
 
+`traces/trace.jsonl` below is an operator-supplied inference trace. Supported formats are
+`aiperf`, `mooncake`, `azure`, `sharegpt`, `agentx`, and `prompt-trace`
+([ARCHITECTURE_V4.md](ARCHITECTURE_V4.md)). This repository ships only the self-test fixture
+`tests/mini_trace.jsonl.gz`.
+
 ```bash
 source cluster.env; P=${#HOSTS[@]}      # physical client hosts
-python3 schedule.py build --trace TRACE.jsonl --model mixtral-8x22b --gpu H100 --tp 8 \
-  --vnodes 16 --nodes "$P" \
+# --tp 8 is the tensor-parallel size
+python3 schedule.py build --trace traces/trace.jsonl --model mixtral-8x22b --gpu H100 --tp 8 \
+  --vnodes 16 --nodes "$P" --trace-format auto \
   --tiers both --local-cap-gib 3000 --shared-cap-gib 20000 --preset write-through \
   --arrival-rate 0.3 --duration-s 3600 --out sched/both-r0.3
 ```
@@ -98,11 +115,11 @@ python3 schedule.py build --trace TRACE.jsonl --model mixtral-8x22b --gpu H100 -
 | `--trace`, `--trace-format` | required, `auto` | input trace; formats `auto`, `aiperf`, `mooncake`, `azure`, `sharegpt`, `agentx`, `prompt-trace` |
 | `--model`, `--gpu`, `--tp` | required, required, 8 | model (`models.py`), GPU template (`gpuprofiles/`), tensor parallel size = GPUs per server |
 | `--vnodes` | off | V virtual inference nodes = GPU servers in the simulated fleet (16 x TP8 = 128 GPUs) |
-| `--nodes` | 1 with `--vnodes` | P physical client hosts that execute them; must equal the number of `HOSTS` |
+| `--nodes` | 1 with `--vnodes`; 6 without `--vnodes` | P physical client hosts that execute them; must equal the number of `HOSTS` |
 | `--placement` | `mod` | virtual node -> host map: `mod` (v % P) or V comma-separated host indices |
-| `--dram-kv-gib` | formula | explicit simulated DRAM per virtual node (default `min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)`) |
-| `--hbm-kv-gib` | from GPU template | explicit HBM KV per virtual node |
-| `--kv-bytes`, `--weight-bytes` | 2, model default | KV element bytes (2 = BF16/FP16, 1 = FP8); weight bytes per parameter |
+| `--dram-kv-gib` | formula | explicit simulated DRAM (dynamic random-access memory) per virtual node (default `min(2 x GPU KV pool, 0.75 x host_dram_gib_per_8gpu x GPUs per node / 8)`). |
+| `--hbm-kv-gib` | from GPU template | explicit HBM (high-bandwidth memory) KV per virtual node |
+| `--kv-bytes`, `--weight-bytes` | 2, model default | KV element bytes (2 = BF16 bfloat16 or FP16 16-bit float, 1 = FP8 8-bit float); weight bytes per parameter |
 | `--chunk-tokens`, `--layer-groups` | 256, 1 | chunk size (128, 256 or 512); N objects per chunk |
 | `--tiers`, `--local-cap-gib`, `--shared-cap-gib` | `shared`, none, 0 (unlimited) | topology and per-tier capacity (local per server; required for `local`/`both`) |
 | `--preset` | `write-through` | `write-through` (LMCache-like), `evict-chain` (offload on eviction) or `custom` with policy overrides |
@@ -123,7 +140,7 @@ GB/s, `gpu_feasibility.peak_minute_util` (must stay <= 100%; aim for 50-90% at t
 ## 5. Sessions ladder
 
 ```bash
-BUILD="--trace TRACE.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 16 --nodes $P \
+BUILD="--trace traces/trace.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 16 --nodes $P \
   --tiers shared --shared-cap-gib 20000 --duration-s 3600" \
 RATES="0.1 0.2 0.3 0.4" STORAGE_NODES=<n> STORAGE_CACHE_GIB=<cache> SHARED_TARGET=s3-rdma \
   ./sessions.sh s3r-shared
@@ -167,7 +184,7 @@ Other tools:
 ## 6. Reading a report
 
 `runs/<name>/report.md` gives the verdict and its reason, turns measured, the gate table in the
-order M5, M2, M3, M4, M1 (value and status per gate), the MLPerf-compatible headline metrics, the
+order M5, M2, M3, M4, M1 (value and status per gate), the headline metrics, the
 audit hashes, the per-client clock offsets and the working set. `result.json` has the detail:
 
 1. **Verdict** and `why` / `fail_reasons` / `invalid_reasons`. INVALID: fix the clients or the
@@ -176,7 +193,7 @@ audit hashes, the per-client clock offsets and the working set. `result.json` ha
    (margin p5, qualifying turns).
 3. **Storage gates:** `gates_detail.M2` (keep-up, aeiou timeline lag p99), `M3` (staging
    would-be drops and drop fraction), `M4` (read-after-write miss fraction, plus per-turn misses).
-4. **Validity:** `validity.headroom` per client (CPU, NIC, swap) and the INVALID reasons
+4. **Validity:** `validity.headroom` per client (CPU, NIC or network interface card, swap) and the INVALID reasons
    (headroom gates, aeiou host lateness, `fs_separation`, missing lag or staging telemetry,
    audit mismatches, clock skew).
 5. **Audit and clocks:** `audit` (status, per-hash agreement across clients, target env hashes)
@@ -190,11 +207,11 @@ audit hashes, the per-client clock offsets and the working set. `result.json` ha
 |---|---|---|
 | INVALID, busy clients | client hosts or one rank's event loop saturated | add client hosts and rebuild with the new `--nodes P` (shape invariance keeps the workload identical), use fewer `--read-lanes`, or lower the rate |
 | INVALID, audit mismatch | clients used different traces, schedules, summaries or target files | redeploy the kit, rebuild the schedule, rerun |
-| INVALID, clock skew | a client's clock is off from NTP | check `chronyc tracking`; fix NTP on that client |
+| INVALID, clock skew | a client's clock is off from NTP (Network Time Protocol) | check `chronyc tracking`; fix NTP on that client |
 | FAIL on M2 (read keep-up < 0.95) | reads trail their planned times: aeiou timeline lag p99 grows | a real storage limit if the clients were healthy: lower the rate, or fix the tier |
 | M3 drops at low load | write path slow, or the write-staging buffer too small | check write latency per tier and `staging_bytes` in the plan (default: the node's simulated DRAM KV tier; `plan.py --staging-bytes` overrides) |
 | M4 misses without drops | writes acknowledged before readable (NFS attribute cache, S3 consistency) | report as a finding; check `lookupcache`/`actimeo` (compare with the `*-uncached` NFS targets) and consistency settings |
 | local M4 misses | local capacity far below one session's context | raise `--local-cap-gib` |
-| `CuObjError ... declined` / token rejected | endpoint not RDMA-enabled, or it rejects the DC token | enable RDMA; try `cuobj_ext.json` (RC) |
-| `no prefill curve` / `Add prefillprofiles/...` | model/GPU/TP has no curve | add one (`prefill.py fit`) or pass `--prefill FILE` to `plan.py` |
+| `CuObjError ... declined` / token rejected | endpoint not RDMA-enabled, or it rejects the `DC_V1` token | enable RDMA; try `cuobj_ext.json` (`EXT_RC_V1`) |
+| M1 uses the schedule `prefill_tps` | model/GPU/TP (tensor parallel size) has no shipped curve | `plan.py` falls back to a linear recompute time at the schedule's `prefill_tps`. Add a curve (`prefill.py fit`) or pass `--prefill FILE` before relying on M1. `prefill.py` itself still exits with `no prefill curve` when asked to resolve a missing curve directly. |
 | GPU feasibility warning | the rate needs more prefill than the fleet has | lower the rate or raise `--vnodes` (the simulated fleet) |

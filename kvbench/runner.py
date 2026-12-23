@@ -36,6 +36,28 @@ import headroom as headroom_mod  # noqa: E402
 
 
 
+def _usable(value: str | None) -> str | None:
+    """Return a resolved setting, or None when it is empty or still an unexpanded ${VAR}."""
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text or "${" in text:
+        return None
+    return text
+
+
+def _s3_endpoint(cfg: dict, backend: str) -> str | None:
+    """S3 endpoint. s3-rdma uses S3_RDMA_ENDPOINT when set, otherwise S3_ENDPOINT."""
+    if backend == "s3rdma":
+        return _usable(cfg.get("S3_RDMA_ENDPOINT")) or _usable(cfg.get("S3_ENDPOINT"))
+    return _usable(cfg.get("S3_ENDPOINT"))
+
+
+def _cuobj_config(cfg: dict) -> str | None:
+    """cuObject JSON path. NVIDIA selects this file with CUOBJ_ENV_PATH_JSON."""
+    return _usable(cfg.get("CUOBJ_ENV_PATH_JSON"))
+
+
 def find_aeiou_bin(explicit: str | None = None) -> Path:
     for c in (explicit, os.environ.get("AEIOU_BIN"), REPO_ROOT / "bin" / "aeiou", shutil.which("aeiou")):
         if c and Path(c).is_file() and os.access(c, os.X_OK):
@@ -421,13 +443,14 @@ def host_endpoints(run_id: str) -> tuple[list[str], dict, str]:
             proto = "s3"
             bucket = cfg.get("S3_BUCKET") or os.environ.get("S3_BUCKET", "kvbench")
             eps.append(f"kv_{tier}=s3://{bucket}/{cfg.get('S3_PREFIX', 'kvbench')}")
-            endpoint = cfg.get("S3_RDMA_ENDPOINT") if backend == "s3rdma" and cfg.get("S3_RDMA_ENDPOINT") else cfg.get("S3_ENDPOINT")
+            endpoint = _s3_endpoint(cfg, backend)
             if endpoint:
                 env["AWS_ENDPOINT_URL"] = endpoint
                 env["AWS_ENDPOINT_URL_S3"] = endpoint
             s3_mode = "rdma" if backend == "s3rdma" else cfg.get("S3_MODE", "async")
-            if backend == "s3rdma" and cfg.get("CUFILE_ENV_PATH_JSON"):
-                env["CUFILE_ENV_PATH_JSON"] = cfg["CUFILE_ENV_PATH_JSON"]
+            cuobj = _cuobj_config(cfg)
+            if backend == "s3rdma" and cuobj:
+                env["CUOBJ_ENV_PATH_JSON"] = cuobj
         else:
             raise SystemExit(f"target {name}: BACKEND {backend!r} is not supported (fs | s3 | s3rdma)")
     host_endpoints.direct = direct
@@ -603,12 +626,13 @@ def main(argv=None) -> int:
             else:
                 protocol = "s3"
                 endpoint = endpoint or "s3://" + (c.get("S3_BUCKET") or "kvbench") + "/kvbench-ceiling"
-                ep = c.get("S3_RDMA_ENDPOINT") if c["BACKEND"] == "s3rdma" and c.get("S3_RDMA_ENDPOINT") else c.get("S3_ENDPOINT")
+                ep = _s3_endpoint(c, c["BACKEND"])
                 if ep:
                     os.environ["AWS_ENDPOINT_URL"] = os.environ["AWS_ENDPOINT_URL_S3"] = ep
                 s3_mode = "rdma" if c["BACKEND"] == "s3rdma" else c.get("S3_MODE", s3_mode)
-                if c.get("CUFILE_ENV_PATH_JSON"):
-                    os.environ["CUFILE_ENV_PATH_JSON"] = c["CUFILE_ENV_PATH_JSON"]
+                cuobj = _cuobj_config(c)
+                if cuobj:
+                    os.environ["CUOBJ_ENV_PATH_JSON"] = cuobj
         if not endpoint:
             raise SystemExit("ceiling needs --endpoint or --target")
         print(json.dumps(run_ceiling(Path(a.out), Path(a.results_prefix), endpoint=endpoint, protocol=protocol,

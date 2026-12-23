@@ -1,7 +1,7 @@
 {
   "name": "H100",
   "vendor": "NVIDIA",
-  "note": "NVIDIA H100 SXM 80 GiB HBM3",
+  "note": "NVIDIA H100 SXM 80 GB HBM3 published figure, stored in hbm_per_gpu_gib",
   "hbm_per_gpu_gib": 80.0,
   "memory": "HBM3",
   "runtime_reserve_per_gpu_gib": 11.0,
@@ -12,5 +12,5 @@
     "H100 SXM5"
   ],
   "host_dram_gib_per_8gpu": 2048.0,
-  "host_dram_reference": "DGX/HGX H100: 2 TB system memory"
+  "host_dram_reference": "DGX H100: 2 TB system memory. HGX reference architecture minimum is 1.5 TB; this profile uses the DGX figure."
 }

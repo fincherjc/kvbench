@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -302,3 +304,62 @@ def evaluate_headroom(summary: dict, gates: dict | None = None) -> dict:
         },
         "gates": g,
     }
+
+
+# ---------------------------------------------------------------- clock offset (cross-host skew)
+DEFAULT_MAX_CLOCK_SKEW_MS = 50.0
+
+
+def parse_chrony_tracking(text: str) -> float | None:
+    """Offset of the system clock from NTP time, in ms (positive = system clock ahead), from
+    `chronyc tracking` output ("System time : 0.000012345 seconds slow of NTP time")."""
+    import re
+    m = re.search(r"System time\s*:\s*([0-9.eE+-]+)\s+seconds\s+(slow|fast)", text)
+    if not m:
+        return None
+    v = float(m.group(1)) * 1000.0
+    return -v if m.group(2) == "slow" else v
+
+
+def parse_timesync_status(text: str) -> float | None:
+    """Offset in ms from `timedatectl timesync-status` ("Offset: +1.234ms", "-12us", "+0.5s")."""
+    import re
+    m = re.search(r"^\s*Offset\s*:\s*([+-]?[0-9.]+)\s*(ns|us|ms|s)\s*$", text, re.M)
+    if not m:
+        return None
+    return float(m.group(1)) * {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1e3}[m.group(2)]
+
+
+def max_clock_skew_ms(override: float | None = None) -> float:
+    if override is not None:
+        return float(override)
+    try:
+        return float(os.environ.get("KVBENCH_MAX_CLOCK_SKEW_MS", DEFAULT_MAX_CLOCK_SKEW_MS))
+    except ValueError:
+        return DEFAULT_MAX_CLOCK_SKEW_MS
+
+
+def sample_clock_offset(max_skew_ms: float | None = None, timeout_s: float = 5.0) -> dict:
+    """Lightweight clock-offset sample for the cross-host skew check. Tries `chronyc tracking`, then
+    `timedatectl timesync-status`. Never raises: when neither tool is installed or working (or the
+    host is not NTP-synchronised) the result has status "unavailable" and offset_ms None."""
+    limit = max_clock_skew_ms(max_skew_ms)
+    out = {"status": "unavailable", "source": None, "offset_ms": None, "max_skew_ms": limit, "exceeded": False}
+    tried = []
+    for tool, args, parse in (("chronyc", ["chronyc", "tracking"], parse_chrony_tracking),
+                              ("timedatectl", ["timedatectl", "timesync-status"], parse_timesync_status)):
+        if not shutil.which(tool):
+            continue
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=timeout_s)
+        except (OSError, subprocess.SubprocessError) as e:
+            tried.append(f"{tool}: {e.__class__.__name__}")
+            continue
+        off = parse(r.stdout) if r.returncode == 0 else None
+        if off is None:
+            tried.append(f"{tool}: no offset (rc {r.returncode})")
+            continue
+        out.update(status="ok", source=tool, offset_ms=round(off, 4), exceeded=abs(off) > limit)
+        return out
+    out["detail"] = "; ".join(tried) or "no chronyc or timedatectl"
+    return out

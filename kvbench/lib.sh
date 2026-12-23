@@ -100,7 +100,7 @@ run_all() {
     # every host builds the same per-client plans and the same fleet abstract
     local plan_args="" a prev=""
     for a in "$@"; do
-      case "$prev" in --run-id|--speedup|--read-lanes|--shards-per-block|--max-events|--duration|--prefill|--write-style|--tier) plan_args+=" $prev $(printf '%q' "$a")";; esac
+      case "$prev" in --run-id|--speedup|--read-lanes|--shards-per-block|--max-events|--duration|--prefill|--write-style|--tier|--store-lanes|--dir-sharding) plan_args+=" $prev $(printf '%q' "$a")";; esac
       [[ "$a" == --read-only || "$a" == --no-puts ]] && plan_args+=" --read-only"
       prev=$a
     done

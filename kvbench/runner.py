@@ -31,6 +31,7 @@ if str(HERE) not in sys.path:
 import struct
 
 import xxh3  # noqa: E402
+import hashlib
 import headroom as headroom_mod  # noqa: E402
 
 
@@ -154,8 +155,9 @@ def planned_get_opens(ast: dict) -> list[tuple[int, str]]:
                     o = env[s[k]["file"]["ref"]]
                     f = o["fields"]
                     tier = o["namespace"].removeprefix("kv_")
+                    shard = f"{f['h0']}/{f['h1']}/" if "h0" in f and "h1" in f else ""   # --dir-sharding hex2
                     order += 1
-                    events.append((clock, li, order, rid, f"{tier}/{f['run_id']}_{f['key']}.{f['ext']}"))
+                    events.append((clock, li, order, rid, f"{tier}/{shard}{f['run_id']}_{f['key']}.{f['ext']}"))
                 elif k in ("cond",):
                     walk(s[k].get("then", []))
         walk(lane)
@@ -212,6 +214,33 @@ def per_turn_gets(ast_path: Path, results_dir: Path, instance: int | None = None
             t["answered_gets"] += 1
             t["present_gets"] += int(present)
     return {"per_turn": per_turn, "unknown_open_answers": unknown, "mismatched_paths": mismatched_paths}
+
+
+def _sha256_file(path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def target_audit() -> dict:
+    """Target env files configured for this host (SHARED_TARGET / LOCAL_TARGET) and their sha256."""
+    import targets
+    out = {}
+    for tier in ("shared", "local"):
+        name = os.environ.get(f"{tier.upper()}_TARGET")
+        if not name:
+            continue
+        try:
+            p = targets.path(name)
+        except SystemExit:
+            continue
+        out[tier] = {"target": os.path.basename(p)[:-4], "sha256": _sha256_file(p)}
+    return out
 
 
 def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoints: list[str], root: Path | None = None,
@@ -315,6 +344,12 @@ def run_plan(plan_prefix: Path, out_dir: Path, results_prefix: Path, *, endpoint
         "storage_io_fingerprint": plan.get("storage_io_fingerprint"),
         "aeiou_verdict": report.get("verdict"), "host_lateness_invalid": run["lateness_invalid"], "headroom": hr,
     }
+    tel["audit"] = dict(plan.get("audit") or {"storage_io_fingerprint": plan.get("storage_io_fingerprint")})
+    tel["audit"]["plan_sha256"] = _sha256_file(plan_path)
+    tel["audit"]["ast_sha256"] = _sha256_file(plan_path.parent / plan["ast"])
+    tel["clock_skew"] = headroom_mod.sample_clock_offset()
+    tel["store_lanes"] = plan.get("store_lanes")
+    tel["dir_sharding"] = plan.get("dir_sharding", "none")
     tel["read_gbps"] = round(tel["bytes_read"] / 1e9 / max(elapsed, 1e-9), 4)
     tel["write_gbps"] = round(tel["bytes_written"] / 1e9 / max(elapsed, 1e-9), 4)
     (out_dir / "telemetry.json").write_text(json.dumps(tel, indent=1) + "\n")
@@ -449,7 +484,8 @@ def run_host(a) -> dict:
                                   speedup=a.speedup, read_only=a.read_only, write_style=a.write_style,
                                   mode=a.mode, prefill_path=a.prefill, duration_s=a.duration,
                                   shards=a.shards_per_block, max_events=a.max_events,
-                                  read_lanes=a.read_lanes)
+                                  read_lanes=a.read_lanes, store_lanes=a.store_lanes,
+                                  dir_sharding=a.dir_sharding)
     ranks = int(a.ranks or 1)
     multi = ranks > 1
     base = Path(os.environ.get("KVBENCH_RESULTS", "/dev/shm/kvbench-results"))
@@ -477,8 +513,14 @@ def run_host(a) -> dict:
                    clean=not a.no_clean, cache_direct=direct and has_posix,
                    ranks=ranks, rank=int(a.rank or 0), coordinator=a.coordinator, fleet_ast=fleet_ast)
     tel["plan_summary"] = {k: p[k] for k in ("ops", "lanes", "tiers")}
+    tel.setdefault("audit", {})["targets"] = target_audit()
     (out / "telemetry.json").write_text(json.dumps(tel, indent=1) + "\n")
     return tel
+
+
+def plan_default_store_lanes() -> int:
+    import plan as plan_mod
+    return plan_mod.STORE_LANES
 
 
 def main(argv=None) -> int:
@@ -522,6 +564,10 @@ def main(argv=None) -> int:
     h.add_argument("--prefill")
     h.add_argument("--duration", type=float)
     h.add_argument("--read-lanes", type=int, default=4)
+    h.add_argument("--store-lanes", type=int, default=plan_default_store_lanes(),
+                   help="write worker lanes per client (default 1); sensitivity knob")
+    h.add_argument("--dir-sharding", default="none", choices=["none", "hex2"],
+                   help="object layout: none (flat, default) or hex2 (2-level sha256(key) subdirectories)")
     h.add_argument("--shards-per-block", type=int)
     h.add_argument("--max-events", type=int)
     h.add_argument("--results-prefix")

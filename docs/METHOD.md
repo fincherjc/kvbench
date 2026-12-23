@@ -220,3 +220,25 @@ Fit a curve from measurements with
 * LRU everywhere; production engines may retain prefixes more cleverly.
 * Model geometry and GPU templates are approximations; check `models.py` against each model's
   config.json before publishing.
+
+## Audit, clock skew and sensitivity knobs
+
+Report the compute-independent gates first: **M5** and **M2-M4** use only storage measurements.
+**M1** divides GPU recompute time from the prefill curve by hydration time, so it is curve-dependent.
+
+* **Audit hashes.** `schedule.py` writes `working_set` (trace, unique and cloned session counts,
+  unique KV blocks) and `audit` (trace, schedule and fingerprint SHA-256) to `summary.json`;
+  `plan.py` copies the input hashes into `plan.json`; `runner.py host` records them, the plan and
+  AST hashes and the target env file hashes in `telemetry.json`. `score.py` compares hashes that
+  are present across clients and writes an `audit` section to the score JSON and `report.md`;
+  a disagreement is INVALID.
+* **Clock skew.** Each client samples its NTP offset (`chronyc tracking`, else
+  `timedatectl timesync-status`; `unavailable` when neither works). An offset or cross-client
+  spread above the limit (default 50 ms, `KVBENCH_MAX_CLOCK_SKEW_MS`) is INVALID.
+* **Sensitivity knobs (defaults unchanged).** `--store-lanes N` (default 1) sets write worker
+  lanes per client; `--dir-sharding hex2` (default `none`, flat) places objects in
+  `<tier>/<h0>/<h1>/` from the first two hex digits of sha256(key), creating the directories with
+  mkdir. Both pass through `runner.py host` and `lib.sh`.
+* **Uncached NFS.** `targets/nfs-rdma-uncached.env` and `targets/nfs-tcp-uncached.env` mount with
+  `lookupcache=none,actimeo=0`, so every lookup reaches the server, as an S3 HEAD does.
+

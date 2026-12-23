@@ -45,7 +45,7 @@ Simulated DRAM is metadata only and never depends on physical client RAM.
 
 | File | Role |
 |---|---|
-| `targets/*.env`, `targets.py` | storage targets: s3-tcp, s3-tls, s3-rdma, nfs-rdma, nfs-tcp, local-nvme |
+| `targets/*.env`, `targets.py` | storage targets: s3-tcp, s3-tls, s3-rdma, nfs-rdma, nfs-tcp, nfs-rdma-uncached, nfs-tcp-uncached, local-nvme |
 | `schedule.py`, `traces.py`, `vnodes.py` | trace -> per-node schedules; trace adapters; virtual-node topology and DRAM sizing |
 | `plan.py` | schedule -> aeiou timeline AST (POSIX and S3, native or staged writes, per-turn groups) |
 | `runner.py` | runs a plan with `bin/aeiou` (`run`, `host`, `ceiling`), headroom sampling, fs_separation, telemetry |
@@ -63,3 +63,5 @@ kvbench is licensed under the Apache License 2.0 (see [../LICENSE](../LICENSE)).
 package dependencies. aeiou is built separately; the optional cuObject client libraries used by
 `s3-rdma` are NVIDIA proprietary (CUDA Toolkit), are not distributed with kvbench, and are needed
 only on S3-over-RDMA lab hosts.
+
+Reports list M5 and M2-M4 (compute-independent) before M1 (depends on the prefill curve), plus audit hashes, clock-skew status and working-set (cloned vs unique sessions) sections. Optional sensitivity knobs: `--store-lanes` (default 1) and `--dir-sharding hex2` (default flat).

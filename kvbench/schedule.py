@@ -425,6 +425,21 @@ def build(a):
             "read_GBps": round(gb(wops["get_shared"]) / win_s, 3), "write_GBps": round(gb(wops["put_shared"]) / win_s, 3),
             "evict_blocks_per_s": round(wops["del_shared"] / win_s, 2),
             "ops_blocks": {k: ops[f"{k}_shared"] for k in ("lookup", "get", "put", "del")}}
+    # working-set transparency: cloned sessions (pick_sessions adds "#<k>" to cloned ids) vs unique
+    cloned = sum(1 for sid, _ in items if "#" in sid)
+    summary["working_set"] = {
+        "trace_sessions": len(sessions_in),
+        "sessions": len(items),
+        "unique_sessions": len(items) - cloned,
+        "cloned_sessions": cloned,
+        "unique_blocks": len({b for x in turns for b in x["blocks"]}),
+        "note": "sessions after --sessions selection/cloning; unique_blocks = distinct KV blocks in all turns' contexts",
+    }
+    audit = {
+        "trace_sha256": traces.sha256_file(a.trace),
+        "schedule_sha256": schedule_sha256(a.out),
+        "note": "schedule_sha256 = sha256 over node<N>.jsonl in node order (name, size, bytes)",
+    }
     if vnode_mode:
         summary["topology"] = topo
         summary["storage_io_fingerprint"] = {
@@ -434,11 +449,26 @@ def build(a):
                           "(time_ms, vnode, tier, op, block, bytes), sorted; independent of physical hosts",
         }
         summary["records_per_host"] = [sum(1 for r in all_recs if r["node"] == h) for h in range(phys_hosts)]
+        audit["storage_io_fingerprint"] = summary["storage_io_fingerprint"]["sha256"]
+    summary["audit"] = audit
     Path(a.out, "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if not summary["gpu_feasibility"]["feasible"]:
         print(f"WARNING: peak GPU prefill demand is {gpu_peak:.0%} of fleet capacity: no real fleet of "
               f"{hosts:g} servers could generate this load. Lower --arrival-rate or add --hosts.")
+
+
+def schedule_sha256(schedule_dir) -> str:
+    """sha256 over the node<N>.jsonl files of a schedule, in numeric node order."""
+    import hashlib
+    d = Path(schedule_dir)
+    files = sorted(d.glob("node*.jsonl"), key=lambda p: int(p.stem[4:]) if p.stem[4:].isdigit() else 0)
+    h = hashlib.sha256()
+    for f in files:
+        data = f.read_bytes()
+        h.update(f"{f.name}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.hexdigest()
 
 
 def remap(a):
@@ -465,6 +495,8 @@ def remap(a):
     if (src / "summary.json").exists():
         s = json.loads((src / "summary.json").read_text())
         s["meta"] = meta
+        if isinstance(s.get("audit"), dict):
+            s["audit"]["schedule_sha256"] = schedule_sha256(out)   # node files changed with the remap
         (out / "summary.json").write_text(json.dumps(s, indent=2))
     print(f"remapped {len(files)} -> {a.targets} nodes in {out}")
 

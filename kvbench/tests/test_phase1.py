@@ -393,6 +393,9 @@ class TestTopologyHelpers(unittest.TestCase):
         self.assertEqual(t["total_dram_kv_gib"], 4629.92)
 
 
+ADDITIVE_SUMMARY_KEYS = ("working_set", "audit")
+
+
 class TestBackwardCompatibility(unittest.TestCase):
     """Existing schedule.py invocations produce byte-identical output to the baseline commit."""
 
@@ -420,7 +423,15 @@ class TestBackwardCompatibility(unittest.TestCase):
                     out = tmp / f"{tag}{i}"
                     cmd = f"python3 schedule.py build --trace tests/mini_trace.jsonl.gz {self.FLEET} {cfg} --out {out}"
                     subprocess.run(cmd, shell=True, cwd=root, check=True, capture_output=True)
-                    outs.append({p.name: p.read_bytes() for p in sorted(out.iterdir())})
+                    files = {p.name: p.read_bytes() for p in sorted(out.iterdir())}
+                    if tag == "n":
+                        # summary.json may gain additive metadata (working_set, audit); everything
+                        # else in it, and every node file byte for byte, must match the baseline
+                        summ = json.loads(files["summary.json"])
+                        for k in ADDITIVE_SUMMARY_KEYS:
+                            summ.pop(k, None)
+                        files["summary.json"] = json.dumps(summ, indent=2).encode()
+                    outs.append(files)
                 self.assertEqual(outs[0], outs[1], cfg)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

@@ -30,9 +30,12 @@ def run_report(res, name=None):
     g = res["gates_detail"]
     L = [f"# kvbench run: {name or res.get('logdir')}", "", f"**Verdict: {res['verdict']}**. {res['why']}.", "",
          f"Executor: aeiou. Turns measured: {res['turns_measured']} of {res['turns_planned']}.", ""]
+    L += ["Gates are listed compute-independent first: M5 and M2-M4 use only storage measurements. "
+          "M1 divides GPU recompute time (from the prefill curve) by hydration time, so it depends on that curve.", ""]
     rows = []
-    for k, label in (("M1", "recompute / hydration margin p5"), ("M2", "read keep-up"), ("M3", "write drops"),
-                     ("M4", "read-after-write miss fraction"), ("M5", "resume hydration p95 ms")):
+    for k, label in (("M5", "resume hydration p95 ms (compute-independent)"), ("M2", "read keep-up"),
+                     ("M3", "write drops"), ("M4", "read-after-write miss fraction"),
+                     ("M1", "recompute / hydration margin p5 (curve-dependent)")):
         v = g[k]
         val = v.get("margin_p5", v.get("keepup", v.get("drop_frac", v.get("raw_miss_frac", v.get("hyd_p95_ms")))))
         if k == "M3":
@@ -45,6 +48,32 @@ def run_report(res, name=None):
     L += [_table(["Gate", "Meaning", "Value", "Status"], rows), ""]
     m = res["mlperf_metrics"]
     L += ["## MLPerf-compatible headline metrics", "", _table(["Metric", "Value"], [[k, _f(v)] for k, v in m.items()]), ""]
+    au = res.get("audit")
+    if au:
+        L += ["## Audit", "", f"Audit hashes: **{au['status']}** across {au['clients']} client(s).", ""]
+        h = au["hashes"]
+        arows = []
+        for key in ("storage_io_fingerprint", "trace_sha256", "schedule_sha256", "summary_sha256"):
+            v = h.get(key) or {}
+            vals = sorted({x for x in v.get("values") or [] if x})
+            arows.append([key, ", ".join(vals) if vals else "-", "yes" if v.get("agree", True) else "NO"])
+        for tier, v in (h.get("targets") or {}).items():
+            vals = sorted({x for x in v.get("sha256") or [] if x})
+            names = sorted({x for x in v.get("targets") or [] if x})
+            arows.append([f"{tier} target ({', '.join(names) or '-'})", ", ".join(vals) if vals else "-",
+                          "yes" if v.get("agree", True) else "NO"])
+        L += [_table(["Hash", "SHA-256", "Agree"], arows), ""]
+        L += [f"- {m}" for m in au.get("mismatches") or []] + ([""] if au.get("mismatches") else [])
+    ck = res.get("clock_skew")
+    if ck:
+        offs = ", ".join("-" if o is None else f"{o:.3f}" for o in ck.get("offsets_ms") or [])
+        L += [f"Clock offset vs NTP per client (ms): {offs or '-'}; status {ck['status']} "
+              f"(limit {ck['max_skew_ms']:g} ms).", ""]
+    ws = res.get("working_set")
+    if ws:
+        L += ["## Working set", "",
+              f"Sessions: {ws.get('sessions')} ({ws.get('unique_sessions')} unique, {ws.get('cloned_sessions')} cloned "
+              f"from {ws.get('trace_sessions')} trace sessions). Unique KV blocks: {ws.get('unique_blocks')}.", ""]
     if res["invalid_reasons"]:
         L += ["INVALID reasons:"] + [f"- {x}" for x in res["invalid_reasons"]] + [""]
     return "\n".join(L)

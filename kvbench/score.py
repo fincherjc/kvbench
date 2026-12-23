@@ -73,6 +73,10 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
         fs_ok = tel.get("fs_separation_ok", True) if fs_separation_ok is None else fs_separation_ok
         if not fs_ok:
             invalid += tel.get("fs_separation_issues") or ["fs_separation: results share a filesystem with the data"]
+    audit = audit_ranks(tels, summary)
+    invalid += audit["mismatches"]
+    clock = check_clock_skew(tels)
+    invalid += clock["issues"]
     invalid = list(dict.fromkeys(invalid))
 
     # ---- M1 / M5 from per-turn hydration measured by aeiou
@@ -192,6 +196,9 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
         "object_direct_put": tels[0].get("object_direct_put") if tels else None,
         "object_copy_objects": tels[0].get("object_copy_objects") if tels else None,
         "storage_io_fingerprint": summary.get("storage_io_fingerprint"),
+        "audit": audit,
+        "clock_skew": clock,
+        "working_set": summary.get("working_set"),
         "mlperf_metrics": {
             "aggregate_read_bw_gbps": round(br / 1e9 / el, 4),
             "aggregate_write_bw_gbps": round(bw / 1e9 / el, 4),
@@ -201,6 +208,74 @@ def score_telemetry(tels: list[dict], summary: dict | None = None, gates: dict |
         },
         "gates": g,
     }
+
+
+AUDIT_KEYS = ("storage_io_fingerprint", "trace_sha256", "schedule_sha256", "summary_sha256")
+
+
+def _rank_audit_value(tel: dict, key: str):
+    a = tel.get("audit") or {}
+    if key == "storage_io_fingerprint":
+        return tel.get("storage_io_fingerprint") or a.get("storage_io_fingerprint")
+    return a.get(key)
+
+
+def audit_ranks(tels: list[dict], summary: dict | None = None) -> dict:
+    """Cross-check audit hashes across the clients' telemetry.
+
+    A hash is compared only where it is present; legacy telemetry without hashes is never flagged.
+    Also compares each client's storage_io_fingerprint with the schedule summary's when both exist,
+    and target env hashes per tier across clients.
+    """
+    summary = summary or {}
+    values, mismatches = {}, []
+    for key in AUDIT_KEYS:
+        vals = [_rank_audit_value(t, key) for t in tels]
+        present = [v for v in vals if v]
+        distinct = sorted(set(present))
+        values[key] = {"values": vals, "present": len(present), "agree": len(distinct) <= 1}
+        if len(distinct) > 1:
+            mismatches.append(f"audit: {key} differs across clients ({', '.join(d[:12] for d in distinct)})")
+    fp_sched = (summary.get("storage_io_fingerprint") or {}).get("sha256")
+    if fp_sched:
+        for i, t in enumerate(tels):
+            v = _rank_audit_value(t, "storage_io_fingerprint")
+            if v and v != fp_sched:
+                mismatches.append(f"audit: client {i} storage_io_fingerprint {v[:12]} != schedule {fp_sched[:12]}")
+    targets = {}
+    for tier in ("shared", "local"):
+        vals = [((t.get("audit") or {}).get("targets") or {}).get(tier, {}).get("sha256") for t in tels]
+        names = [((t.get("audit") or {}).get("targets") or {}).get(tier, {}).get("target") for t in tels]
+        distinct = sorted({v for v in vals if v})
+        targets[tier] = {"targets": names, "sha256": vals, "agree": len(distinct) <= 1}
+        if len(distinct) > 1:
+            mismatches.append(f"audit: {tier} target env file differs across clients")
+    values["targets"] = targets
+    checked = any(values[k]["present"] for k in AUDIT_KEYS) or any(v for t in targets.values() for v in t["sha256"])
+    return {"status": "mismatch" if mismatches else ("ok" if checked else "not recorded"),
+            "clients": len(tels), "hashes": values, "mismatches": list(dict.fromkeys(mismatches))}
+
+
+def check_clock_skew(tels: list[dict], max_skew_ms: float | None = None) -> dict:
+    """Cross-host clock-skew check from each client's clock_skew sample (headroom.sample_clock_offset).
+
+    Flags a client whose |offset| exceeds the limit, and clients whose offsets differ by more than
+    the limit. Samples that are missing or "unavailable" are never flagged.
+    """
+    samples = [t.get("clock_skew") for t in tels]
+    limit = max_skew_ms
+    if limit is None:
+        lims = [s.get("max_skew_ms") for s in samples if isinstance(s, dict) and s.get("max_skew_ms") is not None]
+        limit = float(lims[0]) if lims else headroom_mod.max_clock_skew_ms()
+    offs = [(i, float(s["offset_ms"])) for i, s in enumerate(samples)
+            if isinstance(s, dict) and s.get("status") == "ok" and s.get("offset_ms") is not None]
+    issues = [f"clock skew: client {i} offset {o:.3f} ms exceeds {limit:g} ms" for i, o in offs if abs(o) > limit]
+    spread = (max(o for _, o in offs) - min(o for _, o in offs)) if len(offs) >= 2 else None
+    if spread is not None and spread > limit:
+        issues.append(f"clock skew: offsets differ by {spread:.3f} ms across clients (> {limit:g} ms)")
+    return {"status": "exceeded" if issues else ("ok" if offs else "unavailable"), "max_skew_ms": limit,
+            "offsets_ms": [s.get("offset_ms") if isinstance(s, dict) else None for s in samples],
+            "spread_ms": None if spread is None else round(spread, 4), "issues": issues}
 
 
 def score_aeiou_run(telemetry, **kw):

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -62,6 +63,7 @@ SEED_KEY = "kvbenchseed"
 BOOT_NS = 50_000_000          # gap so the order log exists before the lanes start
 TIERS = ("local", "shared")
 STORE_LANES = 1              # one write worker lane: writes stay serialized, as on the single write lane before
+DIR_SHARDING = ("none", "hex2")
 
 
 # ---------------------------------------------------------------- schedule input
@@ -110,10 +112,29 @@ class Names:
         return f"{p}{self.n}"
 
 
-def _bind(names, ns, run_id, key, ext="data"):
+def hex2_prefix(key):
+    """Deterministic 2-level directory prefix of an object key: the first two hex digits of sha256(key)."""
+    h = hashlib.sha256(str(key).encode()).hexdigest()
+    return h[0], h[1]
+
+
+def _bind(names, ns, run_id, key, ext="data", shard_dirs=None):
     var = names()
-    return var, {"let": {"name": var, "value": {"object": {"namespace": ns, "fields": {
-        "run_id": run_id, "key": key, "ext": ext}}}}}
+    fields = {"run_id": run_id, "key": key, "ext": ext}
+    stmts = []
+    if shard_dirs is not None:
+        # --dir-sharding hex2: <tier>/<h0>/<h1>/<run_id>_<key>.<ext>. aeiou never creates parent
+        # directories on open, so the two directory levels are made with mkdir through helper
+        # namespaces that share the tier's root (<tier>/{h0} and <tier>/{h0}/{h1}); EEXIST is fine
+        # (another object, lane, turn or client made it first). mkdir sends nothing on S3.
+        h0, h1 = hex2_prefix(key)
+        fields.update(h0=h0, h1=h1)
+        base, proto = shard_dirs[ns]
+        for level, vals in ((1, {"h0": h0}), (2, {"h0": h0, "h1": h1})):
+            dv = names("d")
+            stmts.append({"let": {"name": dv, "value": {"object": {"namespace": f"{base}_d{level}", "fields": vals}}}})
+            stmts.append({"mkdir": {"dir": {"ref": dv}, "expect": ["EEXIST"]}})
+    return var, stmts + [{"let": {"name": var, "value": {"object": {"namespace": ns, "fields": fields}}}}]
 
 
 def _write(var, nbytes):
@@ -254,11 +275,48 @@ def merge_fleet(plan_prefixes: list, out) -> dict:
     return info
 
 
+def sha256_file(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def schedule_sha256(schedule_dir) -> str | None:
+    """Same definition as schedule.schedule_sha256: node<N>.jsonl files in numeric node order."""
+    d = Path(schedule_dir)
+    files = sorted(d.glob("node*.jsonl"), key=lambda p: int(p.stem[4:]) if p.stem[4:].isdigit() else 0)
+    if not files:
+        return None
+    h = hashlib.sha256()
+    for f in files:
+        data = f.read_bytes()
+        h.update(f"{f.name}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.hexdigest()
+
+
+def plan_audit(schedule_dir, meta, summary) -> dict:
+    """Hashes that tie a plan to its inputs: trace (when the schedule recorded it), the schedule's
+    node files, its summary.json, and the storage I/O fingerprint."""
+    d = Path(schedule_dir)
+    audit = summary.get("audit") if isinstance(summary.get("audit"), dict) else {}
+    return {
+        "trace_sha256": meta.get("trace_sha256") or audit.get("trace_sha256"),
+        # the schedule's own hash when recorded (every client gets the same summary.json, while
+        # lib.sh gives each client only its own node file); else hash the node files present here
+        "schedule_sha256": audit.get("schedule_sha256") or schedule_sha256(d),
+        "summary_sha256": sha256_file(d / "summary.json") if (d / "summary.json").is_file() else None,
+        "storage_io_fingerprint": (summary.get("storage_io_fingerprint") or {}).get("sha256"),
+    }
+
+
 # ---------------------------------------------------------------- compile
 def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="posix", run_id="kvbench",
                      speedup=1.0, object_bytes=None, read_lanes=4, read_only=False, lookups=True, write_style="native",
                      shards=None, mode="replay", prefill_path=None, duration_s=None, max_events=None,
-                     staging_bytes=None, store_lanes=STORE_LANES):
+                     staging_bytes=None, store_lanes=STORE_LANES, dir_sharding="none"):
     """Compile a schedule into <out>.ast.json + <out>.plan.json. mode: replay | cleanup | prepopulate."""
     out = Path(out)
     meta, recs, summary = load_schedule(schedule_dir, node)
@@ -266,6 +324,9 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
     active = [t for t in active if t in tiers_of(meta)]
     if not active:
         raise SystemExit(f"schedule has tiers {tiers_of(meta)}; --tier {tier} is not one of them")
+    if dir_sharding not in DIR_SHARDING:
+        raise SystemExit(f"--dir-sharding must be one of {DIR_SHARDING}")
+    store_lanes = max(1, int(store_lanes or STORE_LANES))
     obj_bytes = int(object_bytes or meta["object_bytes"])
     nsh = int(shards or shards_per_block(meta))
     read_lanes = max(1, int(read_lanes or 1))
@@ -275,13 +336,27 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
     ns_of = {t: f"kv_{t}" for t in active}
 
     namespaces = {}
+    sd = None
     for t in active:
         # tier directory keeps the two POSIX namespaces on distinct roots (local NVMe vs shared NFS)
         ns = {"pattern": t + "/{run_id}_{key}.{ext}", "fields": {"run_id": "str", "key": "str", "ext": "str"},
               "size": "as_written", "seed": 11 if t == "local" else 13}
+        if dir_sharding == "hex2":
+            ns["pattern"] = t + "/{h0}/{h1}/{run_id}_{key}.{ext}"
+            ns["fields"].update(h0="str", h1="str")
         if t == "shared" and protocol == "s3":
             ns["protocol"] = "s3"
         namespaces[ns_of[t]] = ns
+        if dir_sharding == "hex2":
+            # helper namespaces naming the shard directories, for mkdir; same root as the tier, so
+            # aeiou places them where the tier's --endpoint points (roots are shared)
+            for level, pat, fields in ((1, t + "/{h0}", {"h0": "str"}), (2, t + "/{h0}/{h1}", {"h0": "str", "h1": "str"})):
+                d = {"pattern": pat, "fields": fields, "size": "as_written", "seed": ns["seed"]}
+                if "protocol" in ns:
+                    d["protocol"] = ns["protocol"]
+                namespaces[f"{ns_of[t]}_d{level}"] = d
+            sd = sd or {}
+            sd[ns_of[t]] = (ns_of[t], ns.get("protocol", "posix"))
 
     def shard(sid, r, write=False):
         return zlib.crc32(str(sid).encode()) % read_lanes
@@ -315,14 +390,14 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
                 if lookups:
                     for b in r.get(f"lookup_{t}", []):
                         for s in range(nsh):
-                            var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s))
-                            reads += [bnd, {"stat": {"file": _ref(var), "expect": ["ENOENT"]}}]
+                            var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s), shard_dirs=sd)
+                            reads += [*bnd, {"stat": {"file": _ref(var), "expect": ["ENOENT"]}}]
                             read_tags.append({"rid": r["rid"], "tier": t, "op": "lookup", "planned": b in gets})
                             ops["lookup"] += 1
                 for b in r.get(f"get_{t}", []):
                     for s in range(nsh):
-                        var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s))
-                        reads += [bnd, *_read(var, obj_bytes, True)]
+                        var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s), shard_dirs=sd)
+                        reads += [*bnd, *_read(var, obj_bytes, True)]
                         read_tags += [{"rid": r["rid"], "tier": t, "op": "get", "planned": True}] * 3
                         ops["get"] += 1
             if reads:
@@ -345,13 +420,13 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
                         for s in range(nsh):
                             k = obj_key(t, r, b, s)
                             if write_style == "staged":
-                                vt, bt = _bind(names, ns_of[t], run_id, k, "tmp")
-                                vf, bf = _bind(names, ns_of[t], run_id, k, "data")
-                                st += [bt, bf, *_write(vt, obj_bytes), {"rename": {"from": _ref(vt), "to": _ref(vf)}}]
+                                vt, bt = _bind(names, ns_of[t], run_id, k, "tmp", shard_dirs=sd)
+                                vf, bf = _bind(names, ns_of[t], run_id, k, "data", shard_dirs=sd)
+                                st += [*bt, *bf, *_write(vt, obj_bytes), {"rename": {"from": _ref(vt), "to": _ref(vf)}}]
                                 tags += [None] * 4
                             else:
-                                vf, bf = _bind(names, ns_of[t], run_id, k, "data")
-                                st += [bf, *_write(vf, obj_bytes)]
+                                vf, bf = _bind(names, ns_of[t], run_id, k, "data", shard_dirs=sd)
+                                st += [*bf, *_write(vf, obj_bytes)]
                                 tags += [None] * 3
                             ops["put"] += 1
                     if st:
@@ -361,8 +436,8 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
                     st, tags = [], []
                     for b in r[f"del_{t}"]:
                         for s in range(nsh):
-                            var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s))
-                            st += [bnd, {"unlink": {"file": _ref(var), "expect": ["ENOENT"]}}]
+                            var, bnd = _bind(names, ns_of[t], run_id, obj_key(t, r, b, s), shard_dirs=sd)
+                            st += [*bnd, {"unlink": {"file": _ref(var), "expect": ["ENOENT"]}}]
                             tags += [None]
                             ops["delete"] += 1
                     add(("d",), float(r.get("del_t_ms", r["t_ms"])), st, tags)
@@ -380,12 +455,12 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
         st = []
         for t in active:
             for k in keys[t]:
-                var, bnd = _bind(names, ns_of[t], run_id, k, "data")
+                var, bnd = _bind(names, ns_of[t], run_id, k, "data", shard_dirs=sd)
                 if mode == "cleanup":
-                    st += [bnd, {"unlink": {"file": _ref(var), "expect": ["ENOENT"]}}]
+                    st += [*bnd, {"unlink": {"file": _ref(var), "expect": ["ENOENT"]}}]
                     ops["delete"] += 1
                 else:
-                    st += [bnd, *_write(var, obj_bytes)]
+                    st += [*bnd, *_write(var, obj_bytes)]
                     ops["put"] += 1
         if st:
             add(("u",), 0.0, st, [None] * sum(1 for x in st if "let" not in x))
@@ -394,11 +469,11 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
     lane_bodies = []
     lane_ops = []            # per lane, in lane order: list of tags for its ops (lets excluded)
     for lk in sorted(lanes, key=lambda k: ({"r": 0, "w": 1, "d": 2, "u": 3}[k[0]], str(k))):
-        body, tags_out, prev = [], [], 0.0
+        body, tags_out, prev = [], [], 0
         for t_ms, _, stmts, tags in sorted(lanes[lk], key=lambda e: (e[0], e[1])):
             t_ns = int(round(max(t_ms, 0.0) * 1_000_000 / speed))
             if t_ns > prev:
-                body.append({"compute": {"ns": t_ns - prev}})
+                body.append({"compute": {"ns": int(t_ns - prev)}})
             prev = max(prev, t_ns)
             body += stmts
             tags_out += [t for t in tags if not (t and t.get("op") == "group")]
@@ -406,10 +481,10 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
         lane_ops.append(tags_out)
 
     seed_ns = ns_of[active[0]]
-    sv, sb = _bind(names, seed_ns, run_id, SEED_KEY)
-    boot = [sb, *_write(sv, 4096)]
-    sv2, sb2 = _bind(names, seed_ns, run_id, SEED_KEY)
-    boot += [sb2, {"stat": {"file": _ref(sv2)}}, {"compute": {"ns": BOOT_NS}}]
+    sv, sb = _bind(names, seed_ns, run_id, SEED_KEY, shard_dirs=sd)
+    boot = [*sb, *_write(sv, 4096)]
+    sv2, sb2 = _bind(names, seed_ns, run_id, SEED_KEY, shard_dirs=sd)
+    boot += [*sb2, {"stat": {"file": _ref(sv2)}}, {"compute": {"ns": BOOT_NS}}]
     if len(lane_bodies) == 1:
         tl_body = boot + lane_bodies[0]
     elif lane_bodies:
@@ -454,6 +529,8 @@ def compile_schedule(schedule_dir, out, *, node=None, tier="auto", protocol="pos
                                           "scored_window_s", "topology")},
         "storage_io_fingerprint": (summary.get("storage_io_fingerprint") or {}).get("sha256"),
         "staging_bytes": staging, "store_lanes": int(store_lanes) if staging else None,
+        "dir_sharding": dir_sharding,
+        "audit": plan_audit(schedule_dir, meta, summary),
     }
     plan_path = ast_path.with_name(ast_path.name.replace(".ast.json", ".plan.json"))
     plan_path.write_text(json.dumps(plan, separators=(",", ":")) + "\n")
@@ -483,6 +560,10 @@ def main(argv=None):
         c.add_argument("--read-only", action="store_true")
         c.add_argument("--no-lookups", action="store_true")
         c.add_argument("--write-style", default="native", choices=["native", "staged"])
+        c.add_argument("--store-lanes", type=int, default=STORE_LANES,
+                       help=f"write worker lanes per client (default {STORE_LANES}); sensitivity knob, keep 1 for scored runs")
+        c.add_argument("--dir-sharding", default="none", choices=list(DIR_SHARDING),
+                       help="object layout: none (flat, default) or hex2 (2-level <h0>/<h1> subdirectories from sha256(key))")
         c.add_argument("--prefill", default=None, help="prefill curve JSON for M1 recompute times")
         c.add_argument("--max-events", type=int, default=None, help="smoke tests: keep only the first N object ops")
         c.add_argument("--duration", type=float, default=None, help="stop after this many seconds of run time")
@@ -494,7 +575,8 @@ def main(argv=None):
                          speedup=a.speedup, object_bytes=a.object_bytes, read_only=a.read_only,
                          lookups=not a.no_lookups, write_style=a.write_style, shards=a.shards_per_block, read_lanes=a.read_lanes,
                          mode="replay" if a.cmd == "compile" else a.cmd, prefill_path=a.prefill, max_events=a.max_events,
-                         duration_s=a.duration, staging_bytes=a.staging_bytes)
+                         duration_s=a.duration, staging_bytes=a.staging_bytes, store_lanes=a.store_lanes,
+                         dir_sharding=a.dir_sharding)
     print(json.dumps({k: p[k] for k in ("mode", "ast", "tiers", "ops", "lanes", "shards_per_block",
                                        "storage_io_fingerprint")}, indent=1))
     return 0

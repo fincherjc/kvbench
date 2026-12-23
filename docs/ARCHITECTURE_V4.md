@@ -126,7 +126,7 @@ Headroom gates, per host (implemented in headroom.py):
 A pre-run client ceiling test (kvbench ceiling mode against a fast target) must show each host can exceed the planned peak.
 
 Verdicts:
-1. INVALID if the run cannot be trusted: a client headroom gate tripped (CPU p95, NIC p95, dispatch lateness fraction or p95, swap, buffer exhaustion); aeiou host dispatch lateness p99 over its 10 ms limit; results not on a separate filesystem from the POSIX data (fs_separation); aeiou timeline lag p99 missing on a replay client; staging telemetry missing on a plan with writes. kvbench does not currently measure clock skew or compare config/trace hashes.
+1. INVALID if the run cannot be trusted: a client headroom gate tripped (CPU p95, NIC p95, dispatch lateness fraction or p95, swap, buffer exhaustion); aeiou host dispatch lateness p99 over its 10 ms limit; results not on a separate filesystem from the POSIX data (fs_separation); aeiou timeline lag p99 missing on a replay client; staging telemetry missing on a plan with writes. kvbench records audit hashes (trace, schedule, summary, target env files, storage_io_fingerprint) and a per-client NTP clock-offset sample; score.py marks a run INVALID when a hash present on several clients disagrees, or when a measured clock offset (or the spread across clients) exceeds the limit (default 50 ms, KVBENCH_MAX_CLOCK_SKEW_MS). Missing hashes or unavailable clock tools are never flagged.
 2. FAIL if storage did not hold up: write drops or staging overflow (M3); missing objects on read-after-write (M4); reads not keeping up or abandoned (M2); resume latency over budget (M5); recompute margin too small (M1); storage errors.
 3. PASS otherwise. UNSCORED if there are too few qualifying turns.
 

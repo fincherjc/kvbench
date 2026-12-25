@@ -11,6 +11,7 @@ access), or both. kvbench uses only the Python 3 standard library.
 - What it measures and how results are judged: [../docs/METHOD.md](../docs/METHOD.md)
 - Architecture: [../docs/ARCHITECTURE_V4.md](../docs/ARCHITECTURE_V4.md)
 - How to run it: [../docs/RUNBOOK.md](../docs/RUNBOOK.md); lab validation: [../docs/LAB_VALIDATION_RUNBOOK.md](../docs/LAB_VALIDATION_RUNBOOK.md)
+- B300 pNFS fidelity: [../docs/PROOF_OF_FIDELITY.md](../docs/PROOF_OF_FIDELITY.md)
 - Repository overview: [../README.md](../README.md); lab deployment: [../DEPLOY.md](../DEPLOY.md)
 
 ## Quick start
@@ -67,7 +68,7 @@ write worker lane) and `--dir-sharding hex2` (default `none`, flat layout).
 
 | File | Role |
 |---|---|
-| `targets/*.env`, `targets.py` | storage targets: `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached`, `local-nvme` |
+| `targets/*.env`, `targets.py` | storage targets: `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-rdma-pnfs`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached`, `local-nvme` |
 | `schedule.py`, `traces.py`, `vnodes.py`, `trace_stats.py` | trace -> per-node schedules; trace adapters; virtual-node topology and DRAM sizing; trace statistics |
 | `plan.py` | schedule -> aeiou timeline AST (POSIX, the local-file interface, and S3, native or staged writes, per-turn groups); `fleet` merges per-client plans |
 | `runner.py` | runs a plan with `bin/aeiou` (`run`, `host`, `ceiling`, `clean`), headroom sampling, fs_separation, audit hashes, clock-offset sample, telemetry |

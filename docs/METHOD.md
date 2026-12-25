@@ -25,7 +25,7 @@ gate runs out first.
 |---|---|---|---|
 | HBM, DRAM | GPU and host memory (simulated) | – | no |
 | local | NVMe (non-volatile memory express) in each GPU server | `local-nvme` | no: a session that moves to another server misses |
-| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` (S3 is the S3-compatible object API; NFS is the Network File System; TCP is the Transmission Control Protocol; TLS is Transport Layer Security; RDMA is remote direct memory access) | yes |
+| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-rdma-pnfs`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` (S3 is the S3-compatible object API; NFS is the Network File System; TCP is the Transmission Control Protocol; TLS is Transport Layer Security; RDMA is remote direct memory access) | yes |
 
 Schedules are built for one topology: `--tiers local`, `--tiers shared` or `--tiers both`
 (local first, then shared). Comparing a `local` run with a `both` run of the same workload shows
@@ -274,3 +274,5 @@ Both are accepted by `plan.py`, `runner.py host` and the controller scripts (for
 - LRU (least recently used) everywhere; production engines may retain prefixes more cleverly.
 - Model geometry and GPU templates are approximations; check `models.py` against each model's
   config.json before publishing.
+- Size-matched B300 + pNFS replay, telemetry mapping, and acceptance bars:
+  [PROOF_OF_FIDELITY.md](PROOF_OF_FIDELITY.md).

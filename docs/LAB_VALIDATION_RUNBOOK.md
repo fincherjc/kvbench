@@ -1,5 +1,8 @@
 # Lab Validation Runbook (P client hosts, any P >= 1)
 
+Size-matched B300 + NFSv4.2 RDMA pNFS replay, telemetry mapping, and acceptance bars are in
+[PROOF_OF_FIDELITY.md](PROOF_OF_FIDELITY.md).
+
 This runbook validates standalone kvbench end to end on a lab cluster of `P >= 1` client hosts
 (UVMs: Ubuntu virtual machines; `kvbench/setup.sh` targets Ubuntu 24.04 LTS and warns on other
 versions). Ubuntu 24.04 LTS standard security maintenance runs through May 2029

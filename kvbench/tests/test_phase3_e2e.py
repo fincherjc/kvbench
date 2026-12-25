@@ -497,6 +497,7 @@ class TestPhase3E2E(unittest.TestCase):
         sched_dir, _ = self._both_tiers_schedule("sched_targets")
         listed = subprocess.run([sys.executable, "targets.py"], cwd=KV, capture_output=True, text=True, check=True)
         for name, kind, root in (("nfs-rdma", "shared", "/mnt/kv-nfs-rdma/kvbench"),
+                                 ("nfs-rdma-pnfs", "shared", "/mnt/pnfs/kvbench"),
                                  ("nfs-tcp", "shared", "/mnt/kv-nfs-tcp/kvbench"),
                                  ("local-nvme", "local", "/mnt/nvme/kvbench")):
             with self.subTest(target=name):

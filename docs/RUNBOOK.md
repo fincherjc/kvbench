@@ -56,7 +56,8 @@ A **target** is a file in `targets/` that says how to reach one tier: its backen
 | `s3-tcp` | shared | aeiou S3 async, HTTP | `S3_HTTP_ENDPOINT` |
 | `s3-tls` | shared | aeiou S3 async, HTTPS (HTTP over TLS, Transport Layer Security) | `S3_HTTPS_ENDPOINT` |
 | `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `cuobj.json` (`rdma_transport_type` `DC_V1`), selected by `CUOBJ_ENV_PATH_JSON`; point that variable at `cuobj_ext.json` (`EXT_RC_V1`) if the endpoint rejects the `DC_V1` token |
-| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,nconnect=1,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-rdma-pnfs` | shared | files, O_DIRECT | size-matched pNFS client: `vers=4.2,proto=rdma,port=20049,nconnect=1,rsize=1048576,wsize=1048576,hard`; see [PROOF_OF_FIDELITY.md](PROOF_OF_FIDELITY.md) |
 | `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0`: every lookup reaches the server |
 | `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |
@@ -66,13 +67,16 @@ Copy a target file to change options. Mount and record:
 
 ```bash
 ./mount.sh nfs-rdma        # mounts on all clients, prints findmnt/nfsstat per host -> runs/mounts/
+./mount.sh nfs-rdma-pnfs   # size-matched pNFS client mount at /mnt/pnfs
 ./mount.sh local-nvme      # checks the mount, prints device and filesystem
 ./mount.sh nfs-rdma umount # unmount on all clients
 ```
 
 A mount point that is already mounted is left as it is. The cached and uncached NFS targets use
 the same mount points (`/mnt/kv-nfs-rdma`, `/mnt/kv-nfs-tcp`), so unmount before switching
-between them.
+between them. `nfs-rdma-pnfs` uses `/mnt/pnfs` so a size-matched replay can share the lab pNFS
+mount; if that path is already mounted, `mount.sh` records the live options and creates
+`/mnt/pnfs/kvbench`.
 
 Checks: `./tests/test_e2e.sh` on the controller (the unittest suite, including POSIX runs
 through `bin/aeiou`), and, for RDMA, `ibv_devinfo` on each client.
@@ -115,7 +119,7 @@ python3 schedule.py build --trace traces/trace.jsonl --model mixtral-8x22b --gpu
 | Flag | Default | Meaning |
 |---|---|---|
 | `--trace`, `--trace-format` | required, `auto` | input trace; formats `auto`, `aiperf`, `mooncake`, `azure`, `sharegpt`, `agentx`, `prompt-trace` |
-| `--model`, `--gpu`, `--tp` | required, required, 8 | model (`models.py`), GPU template (`gpuprofiles/`), tensor parallel size = GPUs per server |
+| `--model`, `--gpu`, `--tp` | required unless `--replay-preset`, required unless `--replay-preset`, 8 | model (`models.py`), GPU template (`gpuprofiles/`), tensor parallel size = GPUs per server |
 | `--vnodes` | off | V virtual inference nodes = GPU servers in the simulated fleet (16 x TP8 = 128 GPUs) |
 | `--nodes` | 1 with `--vnodes`; 6 without `--vnodes` | P physical client hosts that execute them; must equal the number of `HOSTS` |
 | `--placement` | `mod` | virtual node -> host map: `mod` (v % P) or V comma-separated host indices |
@@ -125,6 +129,7 @@ python3 schedule.py build --trace traces/trace.jsonl --model mixtral-8x22b --gpu
 | `--chunk-tokens`, `--layer-groups` | 256, 1 | chunk size (128, 256 or 512); N objects per chunk |
 | `--tiers`, `--local-cap-gib`, `--shared-cap-gib` | `shared`, none, 0 (unlimited) | topology and per-tier capacity (local per server; required for `local`/`both`) |
 | `--preset` | `write-through` | `write-through` (LMCache-like), `evict-chain` (offload on eviction) or `custom` with policy overrides |
+| `--replay-preset` | off | `b300-c2` fills the size-matched B300 + pNFS schedule defaults; explicit flags override |
 | `--arrival-rate`, `--duration-s`, `--sessions` | 0, 0, 0 | session mode: sessions per second, for how long (sessions = rate x duration); or a fixed session count |
 | `--node-input-tps`, `--stagger-s` | 0, 0 | rate mode: input tokens/s per client; spread of session starts |
 | `--routing random` | `sticky` | stateless routing: resumes land on other servers (the shared tier matters more) |

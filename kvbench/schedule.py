@@ -40,8 +40,8 @@ from pathlib import Path
 import traces
 import vnodes
 
-from models import (GiB, load_gpus, MODELS, TRACE_BLOCK_TOKENS, kv_bytes_per_token, node_kv_capacity,
-                    normalize_gpu, object_bytes)
+from models import (GiB, load_gpus, MODELS, TRACE_BLOCK_TOKENS, canonical_model, kv_bytes_per_token,
+                    model_choices, node_kv_capacity, normalize_gpu, object_bytes)
 
 PRESETS = {
     # LMCache-style: every new chunk written to the deep tiers after prefill; shared hits promoted.
@@ -50,7 +50,57 @@ PRESETS = {
     # such as Dynamo KVBM: deep tiers only see what falls out of the tier above.
     "evict-chain": {"write_policy": "writeback", "shared_policy": "evict", "promote": True},
 }
+# Size-matched B300 + NFSv4.2 RDMA pNFS replay. Flags the operator passes still win.
+REPLAY_PRESETS = {
+    "b300-c2": {
+        "model": "llama-3.1-nemotron-70b",
+        "gpu": "B300",
+        "tp": 4,
+        "vnodes": 2,
+        "hbm_kv_gib": 800.0,
+        "dram_kv_gib": 400.0,
+        "tiers": "shared",
+        "shared_cap_gib": 0.0,
+        "preset": "evict-chain",
+        "routing": "random",
+        "chunk_tokens": 256,
+        "layer_groups": 1,
+        "kv_bytes": 2,
+        "seed": 42,
+    },
+}
 CLONE_OFFSET = 10 ** 10
+
+
+def _explicit_cli_flags(argv) -> set[str]:
+    names = set()
+    for tok in argv:
+        if tok.startswith("--"):
+            names.add(tok.split("=", 1)[0])
+    return names
+
+
+def apply_replay_preset(a, argv) -> None:
+    """Fill b300-c2 (and future) replay defaults. Explicit CLI flags are left unchanged."""
+    name = getattr(a, "replay_preset", None)
+    if not name:
+        return
+    spec = REPLAY_PRESETS[name]
+    explicit = _explicit_cli_flags(argv)
+    flag_of = {
+        "model": "--model", "gpu": "--gpu", "tp": "--tp", "vnodes": "--vnodes",
+        "hbm_kv_gib": "--hbm-kv-gib", "dram_kv_gib": "--dram-kv-gib", "tiers": "--tiers",
+        "shared_cap_gib": "--shared-cap-gib", "preset": "--preset", "routing": "--routing",
+        "chunk_tokens": "--chunk-tokens", "layer_groups": "--layer-groups",
+        "kv_bytes": "--kv-bytes", "seed": "--seed",
+    }
+    for key, value in spec.items():
+        flags = {flag_of[key]}
+        if key == "shared_cap_gib":
+            flags.add("--store-cap-gib")
+        if flags.isdisjoint(explicit):
+            setattr(a, key, value)
+    a.model = canonical_model(a.model) if a.model else a.model
 
 
 class LRU(collections.OrderedDict):
@@ -149,6 +199,7 @@ def build(a):
     if a.arrival_rate and a.node_input_tps:
         raise SystemExit("use either --arrival-rate (session mode) or --node-input-tps (rate mode)")
 
+    a.model = canonical_model(a.model)
     gpu = normalize_gpu(a.gpu)
     vnode_mode = a.vnodes is not None
     if vnode_mode:
@@ -195,10 +246,17 @@ def build(a):
     if a.arrival_rate and a.duration_s and not a.sessions:
         a.sessions = math.ceil(a.arrival_rate * a.duration_s)
     trace_format = getattr(a, "trace_format", "auto") or "auto"
+    trace_header = None
     if trace_format in ("auto", "aiperf", "mooncake") and             (trace_format != "auto" or traces.detect_format(a.trace) == "aiperf"):
         sessions_in, trace_format = read_sessions(a.trace), "aiperf"
+        trace_block_tokens = TRACE_BLOCK_TOKENS
     else:
-        trace_format, _, sessions_in = traces.schedule_sessions(a.trace, trace_format)
+        trace_format, trace_header, sessions_in = traces.schedule_sessions(a.trace, trace_format)
+        trace_block_tokens = int((trace_header or {}).get("block_tokens") or TRACE_BLOCK_TOKENS)
+    if trace_block_tokens != TRACE_BLOCK_TOKENS:
+        print(f"WARNING: trace block_tokens={trace_block_tokens}; kvbench schedule models "
+              f"{TRACE_BLOCK_TOKENS}-token hash_ids (AIPerf agentic-code). Convert the trace or "
+              f"use an AIPerf/Mooncake JSONL for a size-matched replay.", file=sys.stderr)
     items = pick_sessions(sessions_in, a.sessions, rng)
     starts = None
     if a.arrival_rate:
@@ -256,6 +314,8 @@ def build(a):
         "prefill_tps": prefill_tps, "prefill_source": prefill_src, "decode_tps": a.decode_tps,
         "trace": os.path.basename(a.trace), "sessions": len(items), "seed": a.seed,
     }
+    if getattr(a, "replay_preset", None):
+        meta["replay_preset"] = a.replay_preset
     if vnode_mode:
         # node<p>.jsonl files are physical hosts; records keep their virtual node in "vnode"
         meta.update(nodes=phys_hosts, hosts=phys_hosts, gpus_per_node=gpus_per_node,
@@ -509,8 +569,13 @@ def main():
                                                   "format, see --trace-format)")
     b.add_argument("--trace-format", choices=list(traces.FORMATS), default="auto",
                    help="input trace format (default auto-detect; AIPerf/Mooncake read as before)")
-    b.add_argument("--model", required=True, choices=list(MODELS))
-    b.add_argument("--gpu", required=True, help="GPU template (gpuprofiles/*.json)")
+    b.add_argument("--model", default=None, choices=model_choices(),
+                   help="model name (required unless --replay-preset supplies it)")
+    b.add_argument("--gpu", default=None, help="GPU template (gpuprofiles/*.json); required unless --replay-preset supplies it")
+    b.add_argument("--replay-preset", choices=list(REPLAY_PRESETS), default=None,
+                   help="fill size-matched lab defaults (b300-c2: 2x TP4 Nemotron-70B, 800 GiB HBM, "
+                        "400 GiB DRAM, evict-chain, random routing, unlimited shared pNFS). "
+                        "Explicit flags override the preset. See docs/PROOF_OF_FIDELITY.md.")
     b.add_argument("--tp", type=int, default=8, help="tensor parallel size = GPUs per server = objects per chunk")
     b.add_argument("--kv-bytes", type=int, default=2, help="KV element bytes: 2=BF16/FP16, 1=FP8")
     b.add_argument("--weight-bytes", type=float, default=None, help="weight bytes/param override")
@@ -524,7 +589,7 @@ def main():
     b.add_argument("--gpus-per-node", type=float, default=None, help="GPUs per client (default TP)")
     b.add_argument("--hbm-kv-gib", type=float, default=None, help="HBM KV per client node (default from GPU)")
     b.add_argument("--dram-kv-gib", type=float, default=None,
-                   help="explicit DRAM KV per node (default: min(2 x GPU KV pool, 75% of the platform host DRAM x GPUs per node / 8))")
+                   help="explicit DRAM KV per node (default: min(2 x GPU KV pool, 75%% of the platform host DRAM x GPUs per node / 8))")
     b.add_argument("--tiers", choices=["local", "shared", "both"], default="shared")
     b.add_argument("--local-cap-gib", type=float, default=None, help="local tier capacity per GPU server")
     b.add_argument("--shared-cap-gib", "--store-cap-gib", type=float, default=0,
@@ -560,7 +625,13 @@ def main():
     r.add_argument("--targets", type=int, required=True)
     r.add_argument("--out", required=True)
     a = ap.parse_args()
-    build(a) if a.cmd == "build" else remap(a)
+    if a.cmd == "build":
+        apply_replay_preset(a, sys.argv)
+        if not a.model or not a.gpu:
+            raise SystemExit("--model and --gpu are required unless --replay-preset supplies them")
+        build(a)
+    else:
+        remap(a)
 
 
 if __name__ == "__main__":

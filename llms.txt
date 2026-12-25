@@ -12,6 +12,7 @@ Agents should fetch raw Markdown. GitHub blob HTML can convert to an empty body.
 - [Method](docs/METHOD.md)
 - [Runbook](docs/RUNBOOK.md)
 - [Lab validation](docs/LAB_VALIDATION_RUNBOOK.md)
+- [Proof of Fidelity](docs/PROOF_OF_FIDELITY.md): B300 + NFSv4.2 RDMA pNFS telemetry mapped to kvbench
 - [Kit README](kvbench/README.md)
 - [GPU profiles](kvbench/gpuprofiles/README.md)
 - [Prefill curves](kvbench/prefillprofiles/README.md)

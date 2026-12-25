@@ -131,7 +131,8 @@ lists them. `SHARED_TARGET` and `LOCAL_TARGET` (in `cluster.env` or on the comma
 | `s3-tcp` | shared | aeiou S3, HTTP | `S3_HTTP_ENDPOINT` |
 | `s3-tls` | shared | aeiou S3, HTTPS | `S3_HTTPS_ENDPOINT` |
 | `s3-rdma` | shared | aeiou `--s3 rdma` (NVIDIA cuObject) | needs an aeiou built with `--features cuobj` and `libcuobjclient.so.1` |
-| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,nconnect=1,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
+| `nfs-rdma-pnfs` | shared | files, O_DIRECT | size-matched pNFS client mount: `vers=4.2,proto=rdma,port=20049,nconnect=1,rsize=1048576,wsize=1048576,hard` (kernel attribute cache; `/mnt/pnfs`) |
 | `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
 | `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0` |
 | `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |
@@ -166,6 +167,7 @@ Reports list M5 and M2-M4 first, then M1.
 - [docs/METHOD.md](docs/METHOD.md): method, gates, verdicts, assumptions
 - [docs/RUNBOOK.md](docs/RUNBOOK.md): runbook
 - [docs/LAB_VALIDATION_RUNBOOK.md](docs/LAB_VALIDATION_RUNBOOK.md): lab validation procedure
+- [docs/PROOF_OF_FIDELITY.md](docs/PROOF_OF_FIDELITY.md): B300 + NFSv4.2 RDMA pNFS ground truth, kvbench mapping, size-matched replay command and acceptance bars
 - [kvbench/README.md](kvbench/README.md): the runnable kit
 - [kvbench/gpuprofiles/README.md](kvbench/gpuprofiles/README.md): GPU templates and DRAM sizing
 - [kvbench/prefillprofiles/README.md](kvbench/prefillprofiles/README.md): prefill curves for M1

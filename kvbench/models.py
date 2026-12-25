@@ -27,21 +27,45 @@ MODELS = {
     # context. The fixed sliding-window state (~4.5 MiB/sequence at 16-bit) is not stored per chunk.
     "gpt-oss-120b": (18, 8, 64, 117e9, 0.55, "gpt-oss-120b MoE, Apache 2.0, MXFP4 weights"),
     "dense-320k": (80, 8, 128, 70e9, 2.0, "Parametric large dense (Llama-3.1-70B-like geometry)"),
+    # Llama-3.1-Nemotron-70B-Instruct: same KV geometry as Llama-3.1-70B (80 layers, 8 KV heads,
+    # head_dim 128). BF16 KV is 320 KiB/token. At TP=4 a 256-token chunk is four 20 MiB rank objects.
+    "llama-3.1-nemotron-70b": (80, 8, 128, 70e9, 2.0,
+                              "Llama-3.1-Nemotron-70B-Instruct-HF, Llama-3.1-70B KV geometry"),
     # Harness self-test only: tiny objects so tests run against a mock S3 in memory.
     "tiny-test": (2, 1, 64, 1e8, 2.0, "TEST ONLY - not a real model"),
+}
+
+# CLI aliases that argparse and --model accept. Values are canonical MODELS keys.
+MODEL_ALIASES = {
+    "nemotron-70b": "llama-3.1-nemotron-70b",
+    "nvidia/Llama-3.1-Nemotron-70B-Instruct-HF": "llama-3.1-nemotron-70b",
 }
 
 _GPU_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpuprofiles")
 
 
+def canonical_model(model: str) -> str:
+    """Resolve a --model name or alias to a MODELS key."""
+    if model in MODELS:
+        return model
+    if model in MODEL_ALIASES:
+        return MODEL_ALIASES[model]
+    raise KeyError(model)
+
+
+def model_choices() -> list[str]:
+    """Canonical model names plus CLI aliases, for argparse --model."""
+    return list(MODELS) + [a for a in MODEL_ALIASES if a not in MODELS]
+
+
 def kv_bytes_per_token(model: str, kv_bytes: int = 2) -> int:
-    layers, heads, hdim = MODELS[model][:3]
+    layers, heads, hdim = MODELS[canonical_model(model)][:3]
     return 2 * layers * heads * hdim * kv_bytes
 
 
 def object_bytes(model: str, chunk_tokens: int, tp: int, kv_bytes: int = 2, layer_groups: int = 1) -> int:
     """One object = one chunk, one TP rank, one layer group (layer_groups > 1 models layer-wise transfer)."""
-    total = kv_bytes_per_token(model, kv_bytes) * chunk_tokens
+    total = kv_bytes_per_token(canonical_model(model), kv_bytes) * chunk_tokens
     if total % (tp * layer_groups):
         raise ValueError(f"chunk bytes {total} not divisible by TP={tp} x layer groups={layer_groups}")
     return total // (tp * layer_groups)
@@ -82,7 +106,7 @@ def normalize_gpu(label: str) -> str:
 
 
 def weights_per_gpu_gib(model: str, tp: int, weight_bytes: float | None = None) -> float:
-    params, wb = MODELS[model][3], MODELS[model][4]
+    params, wb = MODELS[canonical_model(model)][3], MODELS[canonical_model(model)][4]
     return params * (weight_bytes if weight_bytes is not None else wb) / tp / GiB
 
 

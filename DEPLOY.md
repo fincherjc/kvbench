@@ -82,7 +82,7 @@ aeiou patches in `third_party/aeiou-pr/`; pass `--cuobj` to build S3/RDMA suppor
 | `SHARED_TARGET`, `LOCAL_TARGET` | default targets for runs (`s3-rdma`, `local-nvme` in the example file); override per command |
 
 Targets live in `targets/*.env` (`python3 targets.py` lists them): `s3-tcp`, `s3-tls`,
-`s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` and `local-nvme`.
+`s3-rdma`, `nfs-rdma`, `nfs-rdma-pnfs`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` and `local-nvme`.
 The uncached NFS targets mount with `lookupcache=none,actimeo=0`, so every lookup reaches the
 server. The shipped `cuobj.json` sets `rdma_transport_type` to `DC_V1`. If the Objects endpoint
 rejects that token, set `CUOBJ_ENV_PATH_JSON=${KVBENCH_DIR}/cuobj_ext.json` in

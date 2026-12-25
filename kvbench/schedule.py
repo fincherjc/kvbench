@@ -524,7 +524,7 @@ def main():
     b.add_argument("--gpus-per-node", type=float, default=None, help="GPUs per client (default TP)")
     b.add_argument("--hbm-kv-gib", type=float, default=None, help="HBM KV per client node (default from GPU)")
     b.add_argument("--dram-kv-gib", type=float, default=None,
-                   help="explicit DRAM KV per node (default: min(2 x GPU KV pool, 75% of the platform host DRAM x GPUs per node / 8))")
+                   help="explicit DRAM KV per node (default: min(2 x GPU KV pool, 75%% of the platform host DRAM x GPUs per node / 8))")
     b.add_argument("--tiers", choices=["local", "shared", "both"], default="shared")
     b.add_argument("--local-cap-gib", type=float, default=None, help="local tier capacity per GPU server")
     b.add_argument("--shared-cap-gib", "--store-cap-gib", type=float, default=0,

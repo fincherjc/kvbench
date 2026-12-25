@@ -11,6 +11,7 @@ access), or both. kvbench uses only the Python 3 standard library.
 - What it measures and how results are judged: [../docs/METHOD.md](../docs/METHOD.md)
 - Architecture: [../docs/ARCHITECTURE_V4.md](../docs/ARCHITECTURE_V4.md)
 - How to run it: [../docs/RUNBOOK.md](../docs/RUNBOOK.md); lab validation: [../docs/LAB_VALIDATION_RUNBOOK.md](../docs/LAB_VALIDATION_RUNBOOK.md)
+- B300 pNFS fidelity: [../docs/PROOF_OF_FIDELITY.md](../docs/PROOF_OF_FIDELITY.md)
 - Repository overview: [../README.md](../README.md); lab deployment: [../DEPLOY.md](../DEPLOY.md)
 
 ## Quick start

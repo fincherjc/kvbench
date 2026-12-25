@@ -27,6 +27,10 @@ MODELS = {
     # context. The fixed sliding-window state (~4.5 MiB/sequence at 16-bit) is not stored per chunk.
     "gpt-oss-120b": (18, 8, 64, 117e9, 0.55, "gpt-oss-120b MoE, Apache 2.0, MXFP4 weights"),
     "dense-320k": (80, 8, 128, 70e9, 2.0, "Parametric large dense (Llama-3.1-70B-like geometry)"),
+    # Llama-3.1-Nemotron-70B-Instruct: same KV geometry as Llama-3.1-70B (80 layers, 8 KV heads,
+    # head_dim 128). BF16 KV is 320 KiB/token. At TP=4 a 256-token chunk is four 20 MiB rank objects.
+    "llama-3.1-nemotron-70b": (80, 8, 128, 70e9, 2.0,
+                              "Llama-3.1-Nemotron-70B-Instruct-HF, Llama-3.1-70B KV geometry"),
     # Harness self-test only: tiny objects so tests run against a mock S3 in memory.
     "tiny-test": (2, 1, 64, 1e8, 2.0, "TEST ONLY - not a real model"),
 }

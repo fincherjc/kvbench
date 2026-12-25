@@ -73,6 +73,8 @@ the other formats go through `traces.py`. `traces.py convert` writes the canonic
 records the input SHA-256 (Secure Hash Algorithm 256-bit digest), and `traces.py detect` prints the detected format.
 
 Blocks are 512 tokens (`models.TRACE_BLOCK_TOKENS`), matching AIPerf agentic-code `hash_ids`.
+A size-matched B300 + pNFS schedule uses explicit flags documented in
+[PROOF_OF_FIDELITY.md](PROOF_OF_FIDELITY.md).
 
 ## 3. GPU-server-scaled, shape-invariant virtual-node tiering
 

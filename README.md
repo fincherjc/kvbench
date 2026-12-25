@@ -98,6 +98,7 @@ number of entries in `HOSTS`.
 | `docs/METHOD.md` | what kvbench measures, the M1-M5 gates, verdicts and the answer it reports |
 | `docs/RUNBOOK.md` | step-by-step runbook from empty client VMs to scored results |
 | `docs/LAB_VALIDATION_RUNBOOK.md` | lab validation across POSIX, NFS, S3 and S3/RDMA targets |
+| `docs/PROOF_OF_FIDELITY.md` | B300 + NFSv4.2 RDMA pNFS telemetry mapped to kvbench |
 | `LICENSE` | Apache License 2.0 |
 | `scripts/build_aeiou.sh` | builds `bin/aeiou` from upstream aeiou plus the patches in `third_party/aeiou-pr/` |
 | `third_party/aeiou-pr/` | aeiou patch series and its `PR_SUMMARY.md` |

@@ -1,6 +1,5 @@
-From 5b0de007895a84a346df1b5943cc460eb71d8237 Mon Sep 17 00:00:00 2001
-From: Hawkeye <hawkeye@localhost>
-Date: Sun, 20 Dec 2026 20:13:36 -0500
+From 2bd1ee198c9172e54c5e54e386329329b37402de Mon Sep 17 00:00:00 2001
+From: kvbench <kvbench@localhost>
 Subject: [PATCH 2/3] Add --object-direct-put for zero-CopyObject KV writes on
  S3
 
@@ -319,6 +318,3 @@ index 8e580296..38b25311 100644
 +    assert_eq!(doc_nat["object_copy_objects"], 0);
 +    assert_eq!(doc_nat["verdict"]["ok"], true);
 +}
--- 
-2.47.3
-

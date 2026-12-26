@@ -26,12 +26,12 @@ which is also fleet rank 0 and the default aeiou coordinator. Build schedules wi
 | Item | Requirement |
 |---|---|
 | Client hosts | P hosts, each with a NIC (network interface card) on the storage data network. Size each one so the clients are not the bottleneck (headroom gates); add hosts rather than changing the workload if they are. `HOSTS[0]` is also the controller |
-| RDMA (`s3-rdma`) | RDMA is remote direct memory access. An RDMA NIC in each client, RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces, and `libcuobjclient.so.1` |
+| RDMA (`s3-rdma`) | RDMA is remote direct memory access. An RDMA NIC in each client, RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces, and the runtime library of the selected transport |
 | Local tier (`local-nvme`) | A per-server filesystem mounted by the operator (default `/mnt/nvme`) |
 | Shared storage | An S3 (S3-compatible object API) bucket and keys, and/or a shared POSIX filesystem you mounted |
 | Clocks | NTP (Network Time Protocol) on every client; clock offsets over 50 ms (`KVBENCH_MAX_CLOCK_SKEW_MS`) make a run INVALID |
 | Results | `KVBENCH_RESULTS` (default `/dev/shm/kvbench-results`) on a filesystem separate from POSIX (local-file interface) data; for multi-host runs it must be shared by every client |
-| aeiou | `bin/aeiou` at the repository root, built with `scripts/build_aeiou.sh` (add `--cuobj` for `s3-rdma`). Build tools are listed in [../README.md](../README.md). |
+| aeiou | `bin/aeiou` at the repository root, built with `scripts/build_aeiou.sh` (add `--s3-rdma` for `s3-rdma`). Build tools are listed in [../README.md](../README.md). |
 
 ## 2. Install and targets
 
@@ -54,7 +54,7 @@ A **target** is a file in `targets/` that says how to reach one tier: its backen
 |---|---|---|---|
 | `shared-fs` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `FS_ROOT` on a filesystem you mounted |
 | `s3` | shared | aeiou S3 async | `S3_ENDPOINT` (`http://` or `https://`) |
-| `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json` |
+| `s3-rdma` | shared | `S3_MODE` or `--s3`: `rdma` (cuObject, default), `hipobj` (hipObject), `verbs` (standard RDMA verbs) | cuObject: `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`; other transports: [patch summary](../third_party/aeiou-pr/PR_SUMMARY.md) |
 | `local-nvme` | local | files, O_DIRECT | per server; not shared; `/mnt/nvme/kvbench` |
 
 Copy a target file to change options. Mount filesystems yourself; kvbench does not mount or

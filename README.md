@@ -124,7 +124,7 @@ lists them. `SHARED_TARGET` and `LOCAL_TARGET` (in `cluster.env` or on the comma
 |---|---|---|---|
 | `shared-fs` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `FS_ROOT` on a filesystem you mounted |
 | `s3` | shared | aeiou S3 | `S3_ENDPOINT` (`http://` or `https://`) |
-| `s3-rdma` | shared | aeiou `--s3 rdma` (cuObject) | needs an aeiou built with `--features cuobj` and `libcuobjclient.so.1` |
+| `s3-rdma` | shared | aeiou `--s3 rdma`, `hipobj`, or `verbs`, selected by `S3_MODE` (default `rdma`) | needs an aeiou built with `--features s3-rdma` and the selected runtime library |
 | `local-nvme` | local | files, O_DIRECT | per-server filesystem; default `FS_ROOT` `/mnt/nvme/kvbench` |
 
 POSIX targets do not encode mount options. Mount NFS, a parallel filesystem, or a local disk
@@ -169,10 +169,11 @@ add on top of upstream aeiou:
 - `0001`: timeline execution on S3 object namespaces.
 - `0002`: `--object-direct-put`, so a staged S3 write (`.tmp` + rename) becomes one PUT of the
   final key instead of a CopyObject plus DELETE.
-- `0003`: optional `--features cuobj` with `--s3 rdma`, an S3-over-RDMA transport that loads
-  `libcuobjclient.so.1` at run time and never falls back to TCP.
+- `0003`: optional `--features s3-rdma`, a unified S3-over-RDMA transport with cuObject
+  (`--s3 rdma`), hipObject (`--s3 hipobj`), and standard RDMA verbs (`--s3 verbs`). It loads the
+  selected library at run time and never falls back to TCP.
 
-`scripts/build_aeiou.sh` (add `--cuobj` for S3/RDMA) clones aeiou into `.aeiou-src` if needed,
+`scripts/build_aeiou.sh` (add `--s3-rdma` for S3/RDMA) clones aeiou into `.aeiou-src` if needed,
 applies the patches and installs `bin/aeiou`. Use `--copy` when the binary will be deployed,
 so remote hosts receive a real file rather than a symlink into the build tree. Agents reading
 these docs should fetch the raw Markdown for the revision they are reading. After that revision
@@ -182,6 +183,5 @@ is on `main`, the default raw URL is
 
 ## License
 
-Apache License 2.0 (see [LICENSE](LICENSE)). The optional cuObject client libraries used
-by `s3-rdma` are proprietary, are not distributed with kvbench, and are needed only on
-S3-over-RDMA hosts.
+Apache License 2.0 (see [LICENSE](LICENSE)). The optional RDMA client libraries used
+by `s3-rdma` are not distributed with kvbench and are needed only on S3-over-RDMA hosts.

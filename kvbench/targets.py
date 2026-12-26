@@ -91,7 +91,7 @@ def load(name: str) -> dict:
 def describe(cfg: dict) -> dict:
     """What to record in run metadata (no secrets)."""
     keys = ("TARGET", "BACKEND", "S3_ENDPOINT", "S3_RDMA_ENDPOINT", "S3_BUCKET", "FS_ROOT", "FS_DIRECT",
-            "FS_SYNC", "CUOBJ_ENV_PATH_JSON", "TIER_KIND")
+            "FS_SYNC", "CUOBJ_ENV_PATH_JSON", "TIER_KIND", "S3_MODE")
     return {k: cfg.get(k) for k in keys if cfg.get(k)}
 
 

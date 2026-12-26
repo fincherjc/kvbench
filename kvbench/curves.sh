@@ -11,7 +11,7 @@ mkdir -p "curves/$NAME"
 IFS=, read -ra WS <<< "$WIDTHS"
 for W in "${WS[@]}"; do
   OUT=curves/$NAME/w$W
-  all_hosts "$OUT" "rm -rf logs/curve-$NAME-w$W; $PY runner.py ceiling --out logs/curve-$NAME-w$W \\
+  all_hosts "$OUT" "rm -rf logs/curve-$NAME-w$W; $(target_env) $PY runner.py ceiling --out logs/curve-$NAME-w$W \\
     --results-prefix \${KVBENCH_RESULTS:-/dev/shm/kvbench-results}/ceil$W --target '$TARGET' \\
     --object-bytes $OBJECT_BYTES --count $COUNT --width $W"
   i=0

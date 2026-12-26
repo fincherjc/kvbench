@@ -7,7 +7,7 @@
 #   NAME     results go to runs/NAME (also the default object key prefix / --run-id)
 #   SPEEDUP  trace time compression (session-mode schedules: 1)
 #   Targets come from SHARED_TARGET / LOCAL_TARGET (cluster.env), e.g.
-#     SHARED_TARGET=nfs-rdma ./run.sh sched/s040 nfs-040 1
+#     SHARED_TARGET=shared-fs ./run.sh sched/s040 fs-040 1
 #
 # Examples
 #   ./run.sh sched/s040 s3r-040 1                                   # read/write, fresh keys

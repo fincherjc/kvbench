@@ -1,4 +1,4 @@
-# Shared controller helpers (sourced by run.sh, sweep.sh, sessions.sh, deploy.sh).
+# Shared controller helpers (sourced by run.sh, sweep.sh, sessions.sh).
 # shellcheck shell=bash
 #
 # Set LOCAL=1 to run every "host" on this machine (harness self-test); REMOTE_DIR is then this folder.

@@ -6,7 +6,7 @@ Agents should fetch raw Markdown. GitHub blob HTML can convert to an empty body.
 
 ## Docs
 
-- [README](README.md): overview, clone, build, deploy, self-test
+- [README](README.md): overview, clone, build, self-test
 - [DEPLOY](DEPLOY.md): lab deployment
 - [Architecture](docs/ARCHITECTURE_V4.md)
 - [Method](docs/METHOD.md)

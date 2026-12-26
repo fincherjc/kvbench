@@ -1,4 +1,4 @@
-# kvbench runbook: P client hosts (any P >= 1), Ubuntu 24.04
+# kvbench runbook: P client hosts (any P >= 1)
 
 From empty VMs (virtual machines) to a scored answer for a KV-cache (key-value cache) storage test. What the numbers mean is in [METHOD.md](METHOD.md); the
 128-GPU lab walk-through is [../DEPLOY.md](../DEPLOY.md); the architecture is in
@@ -25,11 +25,11 @@ which is also fleet rank 0 and the default aeiou coordinator. Build schedules wi
 
 | Item | Requirement |
 |---|---|
-| Client UVMs | P x Ubuntu 24.04 LTS (`setup.sh` warns on other versions), each with a vNIC (virtual network interface card) on the storage data network. Ubuntu 24.04 LTS standard security maintenance runs through May 2029 ([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)). Size each one so the clients are not the bottleneck (headroom gates); add hosts rather than changing the workload if they are. `HOSTS[0]` is also the controller |
-| RDMA (`s3-rdma`, NFS over RDMA) | RDMA is remote direct memory access. NFS is the Network File System. A ConnectX-5 or newer function in each UVM (SR-IOV VF: single-root I/O virtualization virtual function, or passthrough), RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces. NVIDIA's ConnectX-5 user manual says the ConnectX-5 product line has moved to end-of-life ([ConnectX-5 manual](https://networking-docs.nvidia.com/connectx5enhw/)); ConnectX-6 or newer meets the cuObject minimum and is not that EOL (end-of-life) generation. |
-| Local tier (`local-nvme`) | An NVMe (non-volatile memory express) device per UVM with an XFS (a Linux filesystem) mounted at `/mnt/nvme` |
-| Shared storage | An S3 (S3-compatible object API) bucket and keys, and/or an NFS export (`NFS_EXPORT`) |
-| Clocks | chrony on every UVM (installed and started by `setup.sh`); clock offsets over 50 ms (`KVBENCH_MAX_CLOCK_SKEW_MS`) make a run INVALID |
+| Client hosts | P hosts, each with a NIC (network interface card) on the storage data network. Size each one so the clients are not the bottleneck (headroom gates); add hosts rather than changing the workload if they are. `HOSTS[0]` is also the controller |
+| RDMA (`s3-rdma`) | RDMA is remote direct memory access. An RDMA NIC in each client, RoCEv2 (RDMA over Converged Ethernet version 2) to the storage RDMA interfaces, and `libcuobjclient.so.1` |
+| Local tier (`local-nvme`) | A per-server filesystem mounted by the operator (default `/mnt/nvme`) |
+| Shared storage | An S3 (S3-compatible object API) bucket and keys, and/or a shared POSIX filesystem you mounted |
+| Clocks | NTP (Network Time Protocol) on every client; clock offsets over 50 ms (`KVBENCH_MAX_CLOCK_SKEW_MS`) make a run INVALID |
 | Results | `KVBENCH_RESULTS` (default `/dev/shm/kvbench-results`) on a filesystem separate from POSIX (local-file interface) data; for multi-host runs it must be shared by every client |
 | aeiou | `bin/aeiou` at the repository root, built with `scripts/build_aeiou.sh` (add `--cuobj` for `s3-rdma`). Build tools are listed in [../README.md](../README.md). |
 
@@ -40,39 +40,25 @@ or `scripts/build_aeiou.sh --copy` from the repository root). Then:
 
 ```bash
 cd kvbench
-cp cluster.env.example cluster.env && vi cluster.env   # HOSTS, endpoints, keys, NFS_EXPORT, SHARED/LOCAL_TARGET
-./deploy.sh            # packages, sysctls, and bin/aeiou plus scripts/ and third_party/ beside /opt/kvbench
-./deploy.sh --rdma     # cuObject client runtime for s3-rdma
+cp cluster.env.example cluster.env && vi cluster.env   # HOSTS, endpoints, keys, FS_ROOT, SHARED/LOCAL_TARGET
+# copy the kit and bin/aeiou onto every client; mount POSIX filesystems yourself
 python3 targets.py     # list targets
 ```
 
-If `S3_RDMA_ENDPOINT` is unset, `s3-rdma` uses `S3_HTTP_ENDPOINT`.
+If `S3_RDMA_ENDPOINT` is unset, `s3-rdma` uses `S3_ENDPOINT`.
 
 A **target** is a file in `targets/` that says how to reach one tier: its backend (`s3`,
 `s3rdma` or `fs`, all executed by aeiou) and its settings. Shipped targets:
 
 | Target | Tier | Backend | Notes |
 |---|---|---|---|
-| `s3-tcp` | shared | aeiou S3 async, HTTP | `S3_HTTP_ENDPOINT` |
-| `s3-tls` | shared | aeiou S3 async, HTTPS (HTTP over TLS, Transport Layer Security) | `S3_HTTPS_ENDPOINT` |
-| `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `cuobj.json` (`rdma_transport_type` `DC_V1`), selected by `CUOBJ_ENV_PATH_JSON`; point that variable at `cuobj_ext.json` (`EXT_RC_V1`) if the endpoint rejects the `DC_V1` token |
-| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
-| `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
-| `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0`: every lookup reaches the server |
-| `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |
+| `shared-fs` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `FS_ROOT` on a filesystem you mounted |
+| `s3` | shared | aeiou S3 async | `S3_ENDPOINT` (`http://` or `https://`) |
+| `s3-rdma` | shared | cuObject (`aeiou --s3 rdma`) | `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json` |
 | `local-nvme` | local | files, O_DIRECT | per server; not shared; `/mnt/nvme/kvbench` |
 
-Copy a target file to change options. Mount and record:
-
-```bash
-./mount.sh nfs-rdma        # mounts on all clients, prints findmnt/nfsstat per host -> runs/mounts/
-./mount.sh local-nvme      # checks the mount, prints device and filesystem
-./mount.sh nfs-rdma umount # unmount on all clients
-```
-
-A mount point that is already mounted is left as it is. The cached and uncached NFS targets use
-the same mount points (`/mnt/kv-nfs-rdma`, `/mnt/kv-nfs-tcp`), so unmount before switching
-between them.
+Copy a target file to change options. Mount filesystems yourself; kvbench does not mount or
+record mount options. `FS_ROOT` in the environment overrides the target default.
 
 Checks: `./tests/test_e2e.sh` on the controller (the unittest suite, including POSIX runs
 through `bin/aeiou`), and, for RDMA, `ibv_devinfo` on each client.
@@ -81,7 +67,7 @@ through `bin/aeiou`), and, for RDMA, `ibv_devinfo` on each client.
 
 ```bash
 ./curves.sh s3-rdma s3r
-./curves.sh nfs-rdma nfsr
+./curves.sh shared-fs fs
 ./curves.sh local-nvme nvme
 ```
 
@@ -208,12 +194,12 @@ audit hashes, the per-client clock offsets and the working set. `result.json` ha
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | INVALID, busy clients | client hosts or one rank's event loop saturated | add client hosts and rebuild with the new `--nodes P` (shape invariance keeps the workload identical), use fewer `--read-lanes`, or lower the rate |
-| INVALID, audit mismatch | clients used different traces, schedules, summaries or target files | redeploy the kit, rebuild the schedule, rerun |
+| INVALID, audit mismatch | clients used different traces, schedules, summaries or target files | recopy the kit, rebuild the schedule, rerun |
 | INVALID, clock skew | a client's clock is off from NTP (Network Time Protocol) | check `chronyc tracking`; fix NTP on that client |
 | FAIL on M2 (read keep-up < 0.95) | reads trail their planned times: aeiou timeline lag p99 grows | a real storage limit if the clients were healthy: lower the rate, or fix the tier |
 | M3 drops at low load | write path slow, or the write-staging buffer too small | check write latency per tier and `staging_bytes` in the plan (default: the node's simulated DRAM KV tier; `plan.py --staging-bytes` overrides) |
-| M4 misses without drops | writes acknowledged before readable (NFS attribute cache, S3 consistency) | report as a finding; check `lookupcache`/`actimeo` (compare with the `*-uncached` NFS targets) and consistency settings |
+| M4 misses without drops | writes acknowledged before readable (filesystem attribute cache, S3 consistency) | report as a finding; check the live mount options and consistency settings |
 | local M4 misses | local capacity far below one session's context | raise `--local-cap-gib` |
-| `CuObjError ... declined` / token rejected | endpoint not RDMA-enabled, or it rejects the `DC_V1` token | enable RDMA; try `cuobj_ext.json` (`EXT_RC_V1`) |
+| `CuObjError ... declined` / token rejected | endpoint not RDMA-enabled, or it rejects the cuObject transport | enable RDMA; point `CUOBJ_ENV_PATH_JSON` at a matching cuObject JSON |
 | M1 uses the schedule `prefill_tps` | model/GPU/TP (tensor parallel size) has no shipped curve | `plan.py` falls back to a linear recompute time at the schedule's `prefill_tps`. Add a curve (`prefill.py fit`) or pass `--prefill FILE` before relying on M1. `prefill.py` itself still exits with `no prefill curve` when asked to resolve a missing curve directly. |
 | GPU feasibility warning | the rate needs more prefill than the fleet has | lower the rate or raise `--vnodes` (the simulated fleet) |

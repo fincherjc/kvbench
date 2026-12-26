@@ -3,10 +3,9 @@
 Benchmarks storage as a KV-cache (key-value cache) tier for LLM (large language model)
 inference, without GPUs. `aeiou` is the only
 workload driver: kvbench turns an inference trace into a schedule, compiles that schedule into an
-aeiou timeline, runs it with `bin/aeiou`, and scores what aeiou measured. Targets are a local NVMe
-(non-volatile memory express) tier, a shared tier (S3, the S3-compatible object API, or NFS, the
-Network File System, over TCP, the Transmission Control Protocol, or RDMA, remote direct memory
-access), or both. kvbench uses only the Python 3 standard library.
+aeiou timeline, runs it with `bin/aeiou`, and scores what aeiou measured. Targets are a local
+per-server filesystem, a shared POSIX filesystem, S3 (the S3-compatible object API) over TCP
+or RDMA, or both local and shared. kvbench uses only the Python 3 standard library.
 
 - What it measures and how results are judged: [../docs/METHOD.md](../docs/METHOD.md)
 - Architecture: [../docs/ARCHITECTURE_V4.md](../docs/ARCHITECTURE_V4.md)
@@ -21,19 +20,17 @@ default branch, `main`. If the revision you are reading is not on `main` yet, ch
 branch or commit first. Build the driver from the
 repository root first: `./scripts/build_aeiou.sh --copy` (add `--cuobj` for `s3-rdma`).
 The build tools are listed in [../README.md](../README.md).
-The example `cluster.env` defaults `SHARED_TARGET` to `s3-rdma`, which needs a reachable S3
-endpoint, an RDMA-capable lab, and an aeiou built with `--cuobj`. Use the self-test for a
-one-machine check that does not need that lab.
+The example `cluster.env` defaults `SHARED_TARGET` to `shared-fs`. Point `FS_ROOT` at a
+writable directory on a filesystem you mounted. Use the self-test for a one-machine check.
 
 ```bash
 cp cluster.env.example cluster.env && vi cluster.env
-./deploy.sh && ./deploy.sh --rdma          # --rdma only for S3-over-RDMA lab hosts
-./curves.sh s3-rdma s3r                    # storage curve; needs the s3-rdma lab above
+./curves.sh shared-fs fs                    # storage curve against FS_ROOT
 source cluster.env; P=${#HOSTS[@]}         # P = physical client hosts, any P >= 1
 # traces/trace.jsonl is an operator-supplied inference trace in a supported format
 # --tp 8 is the tensor-parallel size (GPUs per simulated server)
 BUILD="--trace traces/trace.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 8 --nodes $P --duration-s 3600 \
-  --tiers shared" RATES="0.1 0.2 0.3" SHARED_TARGET=s3-rdma ./sessions.sh s3r
+  --tiers shared" RATES="0.1 0.2 0.3" SHARED_TARGET=shared-fs ./sessions.sh fs
 ```
 
 Any `P >= 1` physical client hosts can drive any V virtual nodes (`--vnodes`) without changing
@@ -68,7 +65,7 @@ write worker lane) and `--dir-sharding hex2` (default `none`, flat layout).
 
 | File | Role |
 |---|---|
-| `targets/*.env`, `targets.py` | storage targets: `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached`, `local-nvme` |
+| `targets/*.env`, `targets.py` | storage targets: `shared-fs`, `s3`, `s3-rdma`, `local-nvme` |
 | `schedule.py`, `traces.py`, `vnodes.py`, `trace_stats.py` | trace -> per-node schedules; trace adapters; virtual-node topology and DRAM sizing; trace statistics |
 | `plan.py` | schedule -> aeiou timeline AST (POSIX, the local-file interface, and S3, native or staged writes, per-turn groups); `fleet` merges per-client plans |
 | `runner.py` | runs a plan with `bin/aeiou` (`run`, `host`, `ceiling`, `clean`), headroom sampling, fs_separation, audit hashes, clock-offset sample, telemetry |
@@ -76,11 +73,7 @@ write worker lane) and `--dir-sharding hex2` (default `none`, flat layout).
 | `analyze.py`, `score.py`, `report.py`, `charts.py` | scoring and reports from `telemetry.json` |
 | `models.py`, `prefill.py` | KV geometry and GPU templates; GPU recompute curves (`prefillprofiles/`) |
 | `run.sh`, `sessions.sh`, `sweep.sh`, `curves.sh`, `lib.sh` | controller scripts |
-| `setup.sh`, `setup-rdma.sh`, `deploy.sh` | install; `setup.sh` builds aeiou via `../scripts/build_aeiou.sh` if `bin/aeiou` is missing |
-| `mount.sh`, `mount-target.sh` | mount (NFS) or check (local) a filesystem target on every client and record the mount options |
 | `cluster.env.example` | template for `cluster.env` |
-| `cuobj.json`, `cuobj_ext.json` | cuObject client configuration for `aeiou --s3 rdma`, selected by `CUOBJ_ENV_PATH_JSON`. `cuobj.json` sets `rdma_transport_type` to `DC_V1`; `cuobj_ext.json` sets `EXT_RC_V1`. |
-| `cufile.json` | GPUDirect Storage file written beside the cuObject configs; cuObject file selection does not use it |
 | `tests/` | unit and end-to-end tests, small trace fixture |
 
 ## Outputs
@@ -103,17 +96,25 @@ sections for audit hashes, clock-skew status and the working set (unique vs clon
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHARED_TARGET`, `LOCAL_TARGET` | from `cluster.env` | target names in `targets/` |
+| `FS_ROOT` | target default | POSIX shared-tier directory; overrides `shared-fs.env` |
+| `LOCAL_FS_ROOT` | `/mnt/nvme/kvbench` | POSIX local-tier directory for `local-nvme` |
+| `S3_ENDPOINT` | unset | S3 endpoint (`http://` or `https://`) used by `s3` and as the `s3-rdma` fallback |
+| `S3_RDMA_ENDPOINT` | unset | optional S3/RDMA endpoint; if unset, `s3-rdma` uses `S3_ENDPOINT` |
+| `CUOBJ_ENV_PATH_JSON` | unset | cuObject client JSON for `s3-rdma` (library default `/etc/cuobj.json`) |
 | `KVBENCH_RESULTS` | `/dev/shm/kvbench-results` | aeiou results directory (separate from POSIX data; shared across clients for multi-host runs) |
 | `KVBENCH_COORDINATOR`, `KVBENCH_COORD_PORT` | `HOSTS[0]`, random port | aeiou coordinator for multi-host runs |
 | `KVBENCH_MAX_CLOCK_SKEW_MS` | 50 | clock-offset limit for validity |
-| `AEIOU_BIN` | `../bin/aeiou` | aeiou binary. In a checkout this is the repository `bin/aeiou`. After `deploy.sh`, the kit is `/opt/kvbench` and the same default is `/opt/bin/aeiou`, which deploy installs. |
+| `AEIOU_BIN` | `../bin/aeiou` | aeiou binary. In a checkout this is the repository `bin/aeiou`. |
 | `CLUSTER_ENV` | `./cluster.env` | cluster configuration sourced by `lib.sh` |
 | `LOCAL` | 0 | 1 runs every host command on this machine (self-test) |
+
+Target resolution order is CLI arguments, then explicit user environment variables, then the
+target `.env` defaults. `${VAR:-default}` expansion in target files still works.
 
 ## Licensing
 
 kvbench is licensed under the Apache License 2.0 (see [../LICENSE](../LICENSE)). It has no Python
 package dependencies. aeiou is built separately, with the patches in
 [`../third_party/aeiou-pr/`](../third_party/aeiou-pr/PR_SUMMARY.md). The optional cuObject client
-libraries used by `s3-rdma` are NVIDIA proprietary (CUDA, Compute Unified Device Architecture, Toolkit), are not distributed with
+libraries used by `s3-rdma` are proprietary, are not distributed with
 kvbench, and are needed only on S3-over-RDMA lab hosts.

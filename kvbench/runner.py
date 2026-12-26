@@ -618,6 +618,7 @@ def main(argv=None) -> int:
         print(json.dumps({k: tel[k] for k in ("elapsed_s", "bytes_read", "bytes_written", "fs_separation_ok", "staging_would_be_drops")}, indent=1))
     else:
         endpoint, protocol, s3_mode = a.endpoint, a.protocol, a.s3_mode
+        cli_s3 = a.s3_mode
         if a.target:
             import targets
             c = targets.load(a.target)
@@ -629,7 +630,13 @@ def main(argv=None) -> int:
                 ep = _s3_endpoint(c, c["BACKEND"])
                 if ep:
                     os.environ["AWS_ENDPOINT_URL"] = os.environ["AWS_ENDPOINT_URL_S3"] = ep
-                s3_mode = "rdma" if c["BACKEND"] == "s3rdma" else c.get("S3_MODE", s3_mode)
+                # CLI --s3 wins; otherwise s3-rdma uses rdma and other S3 targets use S3_MODE or the CLI default.
+                if c["BACKEND"] == "s3rdma":
+                    s3_mode = "rdma"
+                elif c.get("S3_MODE"):
+                    s3_mode = c["S3_MODE"]
+                else:
+                    s3_mode = cli_s3
                 cuobj = _cuobj_config(c)
                 if cuobj:
                     os.environ["CUOBJ_ENV_PATH_JSON"] = cuobj

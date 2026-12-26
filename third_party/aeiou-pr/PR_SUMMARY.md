@@ -50,5 +50,5 @@ Build the driver from the kvbench repository root:
 
 ## Caveats
 
-- Hardware RDMA data transfer against a live S3/RDMA server needs `libcuobjclient.so.1`, a ConnectX NIC (network interface card), and a cuObject configuration file selected by `CUOBJ_ENV_PATH_JSON` (default `/etc/cuobj.json`). NVIDIA's cuObject getting-started notes require CUDA Toolkit 13.1.1 or later and a compatible NVIDIA GPU driver ([getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)). kvbench writes `cuobj.json` and selects it with `CUOBJ_ENV_PATH_JSON`. `cufile.json` is a GPUDirect Storage file and is not the cuObject configuration selector.
+- Hardware RDMA data transfer against a live S3/RDMA server needs `libcuobjclient.so.1`, a ConnectX NIC (network interface card), and a cuObject configuration file selected by `CUOBJ_ENV_PATH_JSON` (default `/etc/cuobj.json`). NVIDIA's cuObject getting-started notes require CUDA Toolkit 13.1.1 or later and a compatible NVIDIA GPU driver ([getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)). kvbench passes `CUOBJ_ENV_PATH_JSON` from the operator environment when it is set.
 - The aeiou S3 integration tests named above are part of the patch series. They are not part of the kvbench self-test.

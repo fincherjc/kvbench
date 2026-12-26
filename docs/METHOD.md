@@ -24,8 +24,8 @@ gate runs out first.
 | Tier | What it is | Targets | Shared across servers? |
 |---|---|---|---|
 | HBM, DRAM | GPU and host memory (simulated) | – | no |
-| local | NVMe (non-volatile memory express) in each GPU server | `local-nvme` | no: a session that moves to another server misses |
-| shared | storage for the whole fleet | `s3-tcp`, `s3-tls`, `s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` (S3 is the S3-compatible object API; NFS is the Network File System; TCP is the Transmission Control Protocol; TLS is Transport Layer Security; RDMA is remote direct memory access) | yes |
+| local | per-server filesystem in each GPU server | `local-nvme` | no: a session that moves to another server misses |
+| shared | storage for the whole fleet | `shared-fs`, `s3`, `s3-rdma` (S3 is the S3-compatible object API; RDMA is remote direct memory access) | yes |
 
 Schedules are built for one topology: `--tiers local`, `--tiers shared` or `--tiers both`
 (local first, then shared). Comparing a `local` run with a `both` run of the same workload shows
@@ -124,7 +124,7 @@ before a late write lane has stored it; use speedup 1 for scored runs.
 The default write style is `native`. On S3 (the S3-compatible object API), kvbench passes aeiou's `--object-direct-put` (from the
 aeiou patch series), so a staged write is one PUT of the final key instead of a CopyObject plus
 DELETE; the report records `object_direct_put` and `object_copy_objects`.
-`--s3 async` (default for `s3-tcp`/`s3-tls`), `blocking` or `rdma` selects the S3 client mode.
+`--s3 async` (default for `s3`), `blocking` or `rdma` selects the S3 client mode.
 
 ### Timeline lanes
 

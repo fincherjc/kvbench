@@ -496,38 +496,46 @@ class TestPhase3E2E(unittest.TestCase):
         import targets
         sched_dir, _ = self._both_tiers_schedule("sched_targets")
         listed = subprocess.run([sys.executable, "targets.py"], cwd=KV, capture_output=True, text=True, check=True)
-        for name, kind, root in (("nfs-rdma", "shared", "/mnt/kv-nfs-rdma/kvbench"),
-                                 ("nfs-tcp", "shared", "/mnt/kv-nfs-tcp/kvbench"),
-                                 ("local-nvme", "local", "/mnt/nvme/kvbench")):
-            with self.subTest(target=name):
-                cfg = targets.load(name)
-                self.assertEqual(cfg["BACKEND"], "fs")
-                self.assertEqual(cfg["TIER_KIND"], kind)
-                self.assertEqual(cfg["FS_ROOT"], root)
-                self.assertEqual(cfg["TARGET"], name)
-                self.assertIn(name, listed.stdout)
-                desc = targets.describe(cfg)
-                self.assertEqual(desc["BACKEND"], "fs")
-                prefix = self.tmp / f"target_{name}"
-                r = subprocess.run([sys.executable, "plan.py", "compile", "--schedule", str(sched_dir), "--out",
-                                    str(prefix), "--protocol", "posix", "--speedup", "1", "--object-bytes",
-                                    "65536", "--shards-per-block", "1"], cwd=KV, capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                man = json.loads(prefix.with_name(prefix.name + ".plan.json").read_text())
-                ast = json.loads(prefix.with_name(prefix.name + ".ast.json").read_text())
-                self.assertEqual(man["protocol"], "posix")
-                self.assertEqual(man["tiers"], ["local", "shared"])
-                self.assertGreater(man["ops"]["get"], 0)
-                self.assertGreater(man["ops"]["put"], 0)
-                self.assertTrue(all("protocol" not in ns for ns in ast["namespaces"].values()),
-                                "POSIX plans must not mark a namespace as s3")
-        self.assertIn("proto=rdma", targets.load("nfs-rdma")["MOUNT_OPTS"])
-        self.assertIn("proto=tcp", targets.load("nfs-tcp")["MOUNT_OPTS"])
+        old_fs = {k: os.environ.pop(k, None) for k in ("FS_ROOT", "LOCAL_FS_ROOT", "FS_DIRECT")}
+        try:
+            for name, kind, root in (("shared-fs", "shared", "/mnt/shared/kvbench"),
+                                     ("local-nvme", "local", "/mnt/nvme/kvbench")):
+                with self.subTest(target=name):
+                    cfg = targets.load(name)
+                    self.assertEqual(cfg["BACKEND"], "fs")
+                    self.assertEqual(cfg["TIER_KIND"], kind)
+                    self.assertEqual(cfg["FS_ROOT"], root)
+                    self.assertEqual(cfg["TARGET"], name)
+                    self.assertIn(name, listed.stdout)
+                    desc = targets.describe(cfg)
+                    self.assertEqual(desc["BACKEND"], "fs")
+                    prefix = self.tmp / f"target_{name}"
+                    r = subprocess.run([sys.executable, "plan.py", "compile", "--schedule", str(sched_dir), "--out",
+                                        str(prefix), "--protocol", "posix", "--speedup", "1", "--object-bytes",
+                                        "65536", "--shards-per-block", "1"], cwd=KV, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    man = json.loads(prefix.with_name(prefix.name + ".plan.json").read_text())
+                    ast = json.loads(prefix.with_name(prefix.name + ".ast.json").read_text())
+                    self.assertEqual(man["protocol"], "posix")
+                    self.assertEqual(man["tiers"], ["local", "shared"])
+                    self.assertGreater(man["ops"]["get"], 0)
+                    self.assertGreater(man["ops"]["put"], 0)
+                    self.assertTrue(all("protocol" not in ns for ns in ast["namespaces"].values()),
+                                    "POSIX plans must not mark a namespace as s3")
+            self.assertNotIn("MOUNT_OPTS", targets.load("shared-fs"))
+        finally:
+            for k, v in old_fs.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
         # runner.host_endpoints resolves LOCAL_TARGET + SHARED_TARGET to the two POSIX tier roots
-        old = {k: os.environ.get(k) for k in ("LOCAL_TARGET", "SHARED_TARGET")}
+        old = {k: os.environ.get(k) for k in ("LOCAL_TARGET", "SHARED_TARGET", "FS_ROOT", "LOCAL_FS_ROOT")}
         try:
-            os.environ.update(LOCAL_TARGET="local-nvme", SHARED_TARGET="nfs-rdma")
+            os.environ.pop("FS_ROOT", None)
+            os.environ.pop("LOCAL_FS_ROOT", None)
+            os.environ.update(LOCAL_TARGET="local-nvme", SHARED_TARGET="shared-fs")
             eps, _, proto = runner.host_endpoints("t")
         finally:
             for k, v in old.items():
@@ -536,7 +544,7 @@ class TestPhase3E2E(unittest.TestCase):
                 else:
                     os.environ[k] = v
         self.assertEqual(proto, "posix")
-        self.assertEqual(sorted(eps), ["kv_local=/mnt/nvme/kvbench", "kv_shared=/mnt/kv-nfs-rdma/kvbench"])
+        self.assertEqual(sorted(eps), ["kv_local=/mnt/nvme/kvbench", "kv_shared=/mnt/shared/kvbench"])
 
     def test_11_posix_fs_separation_failure_is_invalid(self) -> None:
         """Results on the same filesystem as the POSIX data: detected, refused by aeiou, INVALID."""
@@ -757,9 +765,11 @@ class TestPhase3E2E(unittest.TestCase):
         (tdir / "t-local.env").write_text(f"BACKEND=fs\nFS_ROOT={local}\nFS_DIRECT=1\n")
         (tdir / "t-shared.env").write_text(f"BACKEND=fs\nFS_ROOT={shared}\nFS_DIRECT=1\n")
         old_dir = targets.DIR
-        old_env = {k: os.environ.get(k) for k in ("LOCAL_TARGET", "SHARED_TARGET")}
+        old_env = {k: os.environ.get(k) for k in ("LOCAL_TARGET", "SHARED_TARGET", "FS_ROOT", "LOCAL_FS_ROOT", "FS_DIRECT")}
         try:
             targets.DIR = str(tdir)
+            for k in ("FS_ROOT", "LOCAL_FS_ROOT", "FS_DIRECT"):
+                os.environ.pop(k, None)
             os.environ.update(LOCAL_TARGET="t-local", SHARED_TARGET="t-shared")
             rc = runner.main(["host", "--schedule", str(sched_dir), "--node", "0",
                               "--out", str(self.tmp / "direct_out"), "--run-id", "direct", "--speedup", "20",
@@ -821,6 +831,9 @@ class TestBugSweepRegressions(unittest.TestCase):
 
     def _target_env(self, **targets_: str) -> dict:
         env = dict(os.environ)
+        # Custom target files set FS_ROOT; a process-level FS_ROOT would otherwise win.
+        for k in ("FS_ROOT", "LOCAL_FS_ROOT", "FS_DIRECT"):
+            env.pop(k, None)
         env["KVBENCH_RESULTS"] = str(self.res_tmp)
         env.update(targets_)
         return env
@@ -836,16 +849,22 @@ class TestBugSweepRegressions(unittest.TestCase):
         self._write_target("sweep-shared", f"BACKEND=fs\nFS_ROOT={shared}\nFS_DIRECT=1\n")
         cluster = self.tmp / "cluster.env"
         cluster.write_text("HOSTS=(a b)\nSHARED_TARGET=sweep-shared\n")
-        env = dict(os.environ, LOCAL="1", CLUSTER_ENV=str(cluster), KVBENCH_RESULTS=str(self.res_tmp))
+        env = self._target_env(LOCAL="1", CLUSTER_ENV=str(cluster))
         p = subprocess.run(["bash", "-c", f'cd "{KV}" && source ./lib.sh && run_all "{sched}" "{self.tmp / "out"}" '
                             "--speedup 20 --shards-per-block 1 --duration 5 --run-id sweepmc"],
                            env=env, capture_output=True, text=True, timeout=600)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        consoles = []
+        for n in (0, 1):
+            log = self.tmp / "out" / f"console_node{n}.log"
+            consoles.append(log.read_text() if log.is_file() else f"missing {log}")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr + "\n".join(consoles))
         self.assertNotIn("unbound variable", p.stderr)
         self.assertFalse((shared / "stale_from_earlier_run.data").exists(), "rank 0 must empty the shared tier once")
         tels = []
         for n in (0, 1):
-            tel = json.loads((self.tmp / "out" / f"node{n}" / "telemetry.json").read_text())
+            tel_path = self.tmp / "out" / f"node{n}" / "telemetry.json"
+            self.assertTrue(tel_path.is_file(), f"client {n} telemetry missing\n{consoles[n]}")
+            tel = json.loads(tel_path.read_text())
             self.assertEqual((tel["ranks"], tel["rank"]), (2, n))
             self.assertEqual(tel["posix_cache"], "direct")
             misses = tel["plan_ops"]["get"] - tel["by_kind"].get("read", 0)

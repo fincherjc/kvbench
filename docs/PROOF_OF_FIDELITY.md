@@ -129,7 +129,7 @@ moves the totals.
 | Evict-chain HBM → DRAM → pNFS | `--preset evict-chain` (`write_policy=writeback`): DRAM spill writes the shared tier; warmup is write-heavy until the upper tiers fill | policy 1:1; exact byte totals depend on the trace and simulated prefill/decode clock |
 | 800 / 400 GiB per replica | `--hbm-kv-gib 800 --dram-kv-gib 400`. Default DRAM formula is **not** 400; `--dram-kv-gib` is the sole unclipped override | 1:1 when the preset or flags set them |
 | 2 replicas, cross-replica reuse | `--vnodes 2 --routing random` (lab used an RR proxy). Shared keys are `b<block>_s<shard>` | random ≈ RR; not identical order |
-| pNFS RDMA mount | use a POSIX NFS target (for example `nfs-rdma`) whose live mount matches the golden options; point `FS_ROOT` at a writable directory on that mount | 1:1 when mount options match the lab |
+| pNFS RDMA mount | mount the shared filesystem yourself with the golden options; use `shared-fs` and point `FS_ROOT` at a writable directory on that mount | 1:1 when mount options match the lab |
 | LOOKUP / ENOENT metadata | default plan `stat` of every shared lookup, expecting ENOENT | similar; kvbench uses `stat`, the vLLM client used LOOKUP+ACCESS+OPEN |
 | Write-only warmup then mixed profiling | emergent from cold caches + evict-chain, not a separate warmup I/O mode. `--warmup-frac` only marks the scored window | qualitative |
 | 5 s bursts ≫ 10 min averages | open-loop timeline with `--read-lanes` / `--store-lanes` concurrency; default 4 read / 1 store lane will **not** reproduce 15k ops/s | needs the validation run flags below |
@@ -184,10 +184,10 @@ which the preset supplies.
 7. **Round-robin versus random routing.** Both spread turns across replicas so one replica can
    read blocks the other spilled. Per-turn assignment order differs.
 
-8. **Object tree path.** The golden run stored KV under `/mnt/pnfs/kv-offload`. Point the chosen
-   NFS target `FS_ROOT` at a writable directory on the same export and client mount (for example
-   `/mnt/pnfs/kvbench`). Directory layout does not change object size, O_DIRECT, or the staged
-   rename sequence.
+8. **Object tree path.** The golden run stored KV under `/mnt/pnfs/kv-offload`. Point
+   `FS_ROOT` for `shared-fs` at a writable directory on the same export and client mount (for
+   example `/mnt/pnfs/kvbench`). Directory layout does not change object size, O_DIRECT, or the
+   staged rename sequence.
 
 9. **No GPU token rate.** kvbench will not emit 890 or 963 tok/s. Those numbers bound how much
    real run-to-run noise to tolerate when comparing two inference runs, not a kvbench PASS gate.
@@ -195,17 +195,18 @@ which the preset supplies.
 ## 4. Reproducible size-matched validation replay
 
 Operator supplies the same Weka/AIPerf trace used for the golden runs (`traces/weka-aiperf.jsonl`
-below). Build aeiou, install the kit, mount the shared NFS filesystem with the golden options
+below). Build aeiou, copy the kit, mount the shared NFS filesystem with the golden options
 (for example NFSv4.2 RDMA pNFS with `nconnect=1` and 1 MiB `rsize`/`wsize`; kernel attribute
-cache, not `actimeo=1`), point an NFS target `FS_ROOT` at a writable directory on that mount,
+cache, not `actimeo=1`), set `FS_ROOT` to a writable directory on that mount,
 then:
 
 ```bash
 cd kvbench
 source cluster.env
 P=${#HOSTS[@]}
-# Mount with size-matched options; adjust targets/nfs-rdma.env FS_ROOT / MOUNT_* locally if needed
-./mount.sh nfs-rdma
+# Mount the shared filesystem yourself with size-matched options, then:
+export FS_ROOT=/mnt/pnfs/kvbench
+export SHARED_TARGET=shared-fs
 
 python3 schedule.py build \
   --trace traces/weka-aiperf.jsonl --trace-format aiperf \
@@ -217,7 +218,7 @@ python3 schedule.py build \
   --chunk-tokens 256 --seed 42 \
   --out sched/b300-c2
 
-SHARED_TARGET=nfs-rdma ./run.sh sched/b300-c2 b300-c2 1 \
+SHARED_TARGET=shared-fs ./run.sh sched/b300-c2 b300-c2 1 \
   --write-style staged --read-lanes 64 --store-lanes 16
 ```
 
@@ -272,5 +273,5 @@ Primary telemetry used for this proof (lab captures, not shipped in the git tree
 
 kvbench code paths: `kvbench/models.py`, `kvbench/schedule.py`, `kvbench/plan.py`
 (`--write-style staged`), `kvbench/runner.py` (`--cache direct`),
-`kvbench/targets/nfs-rdma.env`, `kvbench/vnodes.py` (DRAM formula),
+`kvbench/targets/shared-fs.env`, `kvbench/vnodes.py` (DRAM formula),
 `kvbench/tests/test_b300_fidelity.py`.

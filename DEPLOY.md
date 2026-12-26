@@ -31,26 +31,25 @@ P=${#HOSTS[@]}          # physical client hosts; pass --nodes "$P" when building
 
 ## 0. Before you start
 
-- `P >= 1` Ubuntu 24.04 LTS client hosts (UVMs: the lab's Ubuntu virtual machines), with
-  passwordless SSH (Secure Shell) from the controller (`HOSTS[0]`) to every host, including itself, and sudo on
-  each. `setup.sh` warns on other Ubuntu versions. Ubuntu 24.04 LTS standard security
-  maintenance runs through May 2029 ([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)).
-- A built `bin/aeiou` on the controller (`./scripts/build_aeiou.sh --copy` from the repository
+- `P >= 1` client hosts with passwordless SSH (Secure Shell) from the controller (`HOSTS[0]`)
+  to every host, including itself. kvbench does not install packages or tune the hosts.
+- A built `bin/aeiou` on each client (`./scripts/build_aeiou.sh --copy` from the repository
   root). The build prerequisites are in [README.md](README.md): rustup, Rust 1.99.1,
   `nightly-2026-10-15` with `rust-src`, `bpf-linker` v0.12.0, `zstd`, `cc`, `ar`, `git`, and
   network access to [FileSystemGuy/aeiou](https://github.com/FileSystemGuy/aeiou).
-- S3 (S3-compatible object API): the Objects test bucket, access keys, and HTTP/HTTPS endpoints. `S3_RDMA_ENDPOINT` is
-  optional: if it is unset, `s3-rdma` uses `S3_HTTP_ENDPOINT`. An unset variable is not used as
-  a literal endpoint.
-- S3 over RDMA (remote direct memory access) (`s3-rdma`): an RDMA NIC in each client, `libcuobjclient.so.1`, and an aeiou built
-  with `--features cuobj` (`scripts/build_aeiou.sh --cuobj --copy`). NVIDIA's cuObject client
-  getting-started notes require CUDA (Compute Unified Device Architecture) Toolkit 13.1.1 or later, an NVIDIA GPU driver compatible
-  with that toolkit, ConnectX-5 or newer, and the RDMA libraries
+- S3 (S3-compatible object API): a test bucket, access keys, and `S3_ENDPOINT` (`http://` or
+  `https://`). `S3_RDMA_ENDPOINT` is optional: if it is unset, `s3-rdma` uses `S3_ENDPOINT`.
+  An unset variable is not used as a literal endpoint.
+- S3 over RDMA (remote direct memory access) (`s3-rdma`): an RDMA NIC in each client,
+  `libcuobjclient.so.1`, an aeiou built with `--features cuobj`
+  (`scripts/build_aeiou.sh --cuobj --copy`), and a cuObject client JSON selected by
+  `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`
   ([cuObject getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)).
-  The same notes say configuration-file selection uses `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`.
-- NFS (Network File System): an export (`NFS_EXPORT`) reachable over RDMA (remote direct memory access, port 20049) and TCP (Transmission Control Protocol), for the `nfs-*` targets.
-- Local tier: an NVMe (non-volatile memory express) filesystem mounted at `/mnt/nvme` on each client host (or change
-  `targets/local-nvme.env`).
+- Shared POSIX filesystem: mount it yourself (NFS or any other local-file path) and set
+  `FS_ROOT` to a writable directory on that mount. kvbench does not mount storage or record
+  mount options.
+- Local tier: a per-server filesystem, default `/mnt/nvme/kvbench` (or set `LOCAL_FS_ROOT` /
+  change `targets/local-nvme.env`).
 - A results directory on a filesystem separate from the POSIX (local-file interface) data under test. The default is
   `/dev/shm/kvbench-results` (`KVBENCH_RESULTS`).
 
@@ -67,48 +66,33 @@ cp cluster.env.example cluster.env && vi cluster.env
 ```
 
 The repository root holds `README.md`, `DEPLOY.md`, `docs/`, `kvbench/`, `scripts/` and
-`third_party/`; the runnable kit is its `kvbench/` subdirectory. `deploy.sh` copies the kit to
-`$REMOTE_DIR` and copies `bin/aeiou`, `scripts/`, and `third_party/` into the parent of
-`$REMOTE_DIR` (default parent `/opt`). If `bin/aeiou` is missing, `setup.sh` builds it with
-`scripts/build_aeiou.sh` (a Rust toolchain is required on that host). That script applies the
-aeiou patches in `third_party/aeiou-pr/`; pass `--cuobj` to build S3/RDMA support.
+`third_party/`; the runnable kit is its `kvbench/` subdirectory. Copy the kit to `$REMOTE_DIR`
+on each client and place `bin/aeiou`, `scripts/`, and `third_party/` in the parent of
+`$REMOTE_DIR`. Pass `--cuobj` to `scripts/build_aeiou.sh` to build S3/RDMA support.
 
 | Variable | Value |
 |---|---|
 | `HOSTS`, `SSH_USER` | the P client hosts in node order (controller first), and your lab user |
 | `REMOTE_DIR` | `/opt/kvbench` |
-| `S3_HTTP_ENDPOINT`, `S3_HTTPS_ENDPOINT`, `S3_RDMA_ENDPOINT`, `S3_BUCKET`, `AWS_*` | Objects endpoint, bucket and credentials |
-| `NFS_EXPORT` | e.g. `nfs-server:/kvcache` |
-| `SHARED_TARGET`, `LOCAL_TARGET` | default targets for runs (`s3-rdma`, `local-nvme` in the example file); override per command |
+| `S3_ENDPOINT`, `S3_RDMA_ENDPOINT`, `S3_BUCKET`, `AWS_*` | Objects endpoint, bucket and credentials |
+| `FS_ROOT`, `LOCAL_FS_ROOT` | POSIX directories on filesystems you mounted |
+| `SHARED_TARGET`, `LOCAL_TARGET` | default targets for runs (`shared-fs`, `local-nvme` in the example file); override per command |
 
-Targets live in `targets/*.env` (`python3 targets.py` lists them): `s3-tcp`, `s3-tls`,
-`s3-rdma`, `nfs-rdma`, `nfs-tcp`, `nfs-rdma-uncached`, `nfs-tcp-uncached` and `local-nvme`.
-The uncached NFS targets mount with `lookupcache=none,actimeo=0`, so every lookup reaches the
-server. The shipped `cuobj.json` sets `rdma_transport_type` to `DC_V1`. If the Objects endpoint
-rejects that token, set `CUOBJ_ENV_PATH_JSON=${KVBENCH_DIR}/cuobj_ext.json` in
-`targets/s3-rdma.env`. `cuobj_ext.json` sets `rdma_transport_type` to `EXT_RC_V1`.
-NVIDIA documents that the cuObject client does not select its configuration through
-`CUFILE_ENV_PATH_JSON`.
+Targets live in `targets/*.env` (`python3 targets.py` lists them): `shared-fs`, `s3`,
+`s3-rdma` and `local-nvme`. Explicit environment variables override target `.env` defaults.
+For `s3-rdma`, set `CUOBJ_ENV_PATH_JSON` to your cuObject client JSON.
 
 ## 2. Install and check
 
 ```bash
-./deploy.sh && ./deploy.sh --rdma          # every host: "setup complete", "setup-rdma complete"
+# copy kvbench/, bin/aeiou, scripts/ and third_party/ onto every client
 cd /opt/kvbench
-./tests/test_e2e.sh     # one-machine POSIX unittest suite through /opt/bin/aeiou
-./mount.sh nfs-rdma && ./mount.sh nfs-tcp && ./mount.sh local-nvme  # mount + record options per host
+./tests/test_e2e.sh     # one-machine POSIX unittest suite
 source cluster.env; for h in "${HOSTS[@]}"; do ssh $h "ibv_devinfo | grep -E 'hca_id|state'"; done
 ```
 
-`./deploy.sh --rdma` is only needed for `s3-rdma`. It installs the NVIDIA cuObject client
-libraries from NVIDIA's CUDA repository on each host (kvbench never distributes them) and writes
-each host's RDMA interface addresses into `cuobj.json`, `cuobj_ext.json` and `cufile.json`.
-`s3-rdma` selects `cuobj.json` through `CUOBJ_ENV_PATH_JSON`. `cufile.json` is the GPUDirect
-Storage file written beside them; cuObject configuration-file selection does not use it.
-`./mount.sh TARGET` records `findmnt`/`nfsstat` output per host in `runs/mounts/<target>/`.
-An NFS target that is already mounted is not remounted, so unmount first
-(`./mount.sh TARGET umount`) when switching between a cached and an uncached NFS target on the
-same mount point.
+Install the cuObject client runtime on each host yourself when using `s3-rdma`. kvbench never
+distributes `libcuobjclient.so`.
 
 ## 3. Storage curves (ceiling probes)
 
@@ -117,9 +101,8 @@ KV-sized objects (default `OBJECT_BYTES=7340032`, one Mixtral TP8 object of 7 Mi
 
 ```bash
 ./curves.sh s3-rdma s3r
-./curves.sh s3-tcp  s3t
-./curves.sh nfs-rdma nfsr
-./curves.sh nfs-tcp  nfst
+./curves.sh s3      s3t
+./curves.sh shared-fs fs
 OBJECT_BYTES=7340032 WIDTHS=8,16,32,64,128 COUNT=256 ./curves.sh local-nvme nvme
 ```
 
@@ -189,10 +172,9 @@ Then change one thing at a time:
 
 | Run | Change |
 |---|---|
-| S3 over TCP | `SHARED_TARGET=s3-tcp` |
-| NFS over RDMA / TCP | `SHARED_TARGET=nfs-rdma` / `nfs-tcp` |
-| NFS with uncached lookups | `SHARED_TARGET=nfs-rdma-uncached` / `nfs-tcp-uncached` |
-| Local NVMe only | `BUILD="$FLEET --tiers local --local-cap-gib <GiB per server>"` |
+| S3 over TCP | `SHARED_TARGET=s3` |
+| Shared POSIX filesystem | `SHARED_TARGET=shared-fs` |
+| Local filesystem only | `BUILD="$FLEET --tiers local --local-cap-gib <GiB per server>"` |
 | Local + shared | `BUILD="$FLEET --tiers both --local-cap-gib <GiB> --shared-cap-gib 20000"` |
 | Offload on eviction | add `--preset evict-chain` to BUILD |
 | Stateless routing | add `--routing random` to BUILD |
@@ -212,19 +194,16 @@ To compare a local-only run with a local + shared run at one rate:
 | `runs/<prefix>-sweep.md` | the answer: highest passing load in live sessions and GPUs |
 | `runs/<prefix>-r<rate>/report.md`, `result.json` | scorecard per rate: verdict, gates (M5, M2-M4, M1), headline metrics, audit hashes, clock offsets, working set |
 | `runs/<a>-compare.md` | side-by-side runs |
-| `runs/mounts/<target>/` | how each filesystem target was mounted on each host |
 
 ## If something goes wrong
 
 | Symptom | Fix |
 |---|---|
-| `deploy_*.log` shows apt errors | rerun `./deploy.sh`; it is safe to repeat |
 | `ERROR: schedule ... has N nodes but HOSTS has P` | rebuild with `--nodes "$P"` (P = number of `HOSTS`) |
 | `--s3 rdma` fails at start | check that `bin/aeiou` was built with `--cuobj` and that `libcuobjclient.so.1` is installed |
-| Objects rejects the cuObject token | Point `CUOBJ_ENV_PATH_JSON` at `cuobj_ext.json` (`EXT_RC_V1`) in `targets/s3-rdma.env`; ask the Objects team about the header limit |
-| `mount.sh` fails for nfs-rdma | `modprobe rpcrdma`; check port 20049 and that the export allows RDMA |
+| Objects rejects the cuObject token | Point `CUOBJ_ENV_PATH_JSON` at a cuObject JSON whose transport matches the endpoint |
 | First rate `INVALID` | clients busy (headroom gate or aeiou host lateness): add client hosts and rebuild with the new `--nodes P` (shape invariance keeps the workload identical), use fewer `--read-lanes`, or lower the rate |
-| `INVALID` with an audit mismatch | the clients did not run the same trace, schedule, summary or target file; redeploy and rebuild |
+| `INVALID` with an audit mismatch | the clients did not run the same trace, schedule, summary or target file; recopy the kit and rebuild |
 | `INVALID` with clock skew | fix NTP (Network Time Protocol; `chronyc tracking`) on the named clients; the limit is `KVBENCH_MAX_CLOCK_SKEW_MS` (default 50 ms) |
 | `FAIL` on M2 (read keep-up < 0.95) with healthy clients | that rate is over the storage read limit |
 | M1 `unscored` at low rates | fewer than 100 long resumes: run longer or raise the rate |

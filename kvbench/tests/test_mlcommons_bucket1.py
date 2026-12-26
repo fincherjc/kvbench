@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MLCommons hardening (bucket 1): audit hashes, cross-rank checks, clock-skew sampling,
-opt-in --store-lanes / --dir-sharding, uncached NFS targets, working-set stats, integer compute.ns."""
+opt-in --store-lanes / --dir-sharding, POSIX target defaults, working-set stats, integer compute.ns."""
 from __future__ import annotations
 
 import copy
@@ -286,7 +286,7 @@ class TestScoreAudit(unittest.TestCase):
         self.assertEqual(score.score_telemetry([a, b])["audit"]["status"], "ok")
 
     def test_target_mismatch_invalid(self):
-        r = score.score_telemetry([tel(target=("nfs-tcp", "a" * 64)), tel(target=("s3-tcp", "b" * 64))])
+        r = score.score_telemetry([tel(target=("shared-fs", "a" * 64)), tel(target=("s3", "b" * 64))])
         self.assertEqual(r["verdict"], "INVALID")
 
     def test_fingerprint_vs_schedule_summary(self):
@@ -321,17 +321,19 @@ class TestScoreAudit(unittest.TestCase):
 
 
 class TestTargets(unittest.TestCase):
-    def test_uncached_nfs_targets(self):
-        for t in ("rdma", "tcp"):
-            base = (KV / "targets" / f"nfs-{t}.env").read_text()
-            new = (KV / "targets" / f"nfs-{t}-uncached.env").read_text()
-            self.assertIn("lookupcache=positive,actimeo=1", base)
-            self.assertIn("lookupcache=none,actimeo=0", new)
-            self.assertNotIn("actimeo=1", new)
-            cfg = targets.load(f"nfs-{t}-uncached")
-            self.assertEqual(cfg["BACKEND"], "fs")
-            strip = lambda txt: [l for l in txt.splitlines() if not l.startswith("#") and "MOUNT_OPTS" not in l]
-            self.assertEqual(strip(base), strip(new))
+    def test_shared_fs_has_no_mount_opts(self):
+        text = (KV / "targets" / "shared-fs.env").read_text()
+        self.assertNotIn("MOUNT_", text)
+        old = os.environ.pop("FS_DIRECT", None)
+        try:
+            cfg = targets.load("shared-fs")
+        finally:
+            if old is None:
+                os.environ.pop("FS_DIRECT", None)
+            else:
+                os.environ["FS_DIRECT"] = old
+        self.assertEqual(cfg["BACKEND"], "fs")
+        self.assertEqual(cfg["FS_DIRECT"], "1")
 
 
 if __name__ == "__main__":

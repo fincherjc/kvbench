@@ -1,11 +1,8 @@
 # Lab Validation Runbook (P client hosts, any P >= 1)
 
-This runbook validates standalone kvbench end to end on a lab cluster of `P >= 1` client hosts
-(UVMs: Ubuntu virtual machines; `kvbench/setup.sh` targets Ubuntu 24.04 LTS and warns on other
-versions). Ubuntu 24.04 LTS standard security maintenance runs through May 2029
-([Ubuntu release cycle](https://ubuntu.com/about/release-cycle)). It covers local NVMe
-(non-volatile memory express), NFS (Network File System) over RDMA (remote direct memory access)
-and TCP (Transmission Control Protocol), S3 (S3-compatible object API) over TCP, and S3 over RDMA.
+This runbook validates standalone kvbench end to end on a lab cluster of `P >= 1` client hosts.
+It covers a local per-server filesystem, a shared POSIX filesystem, S3 (S3-compatible object API)
+over TCP, and S3 over RDMA (remote direct memory access).
 POSIX names the local-file interface; `O_DIRECT` is the open flag that bypasses the page cache. kvbench drives storage only through
 the aeiou binary, which is built with the aeiou patches in `third_party/aeiou-pr/`: S3 timeline
 execution, `--object-direct-put`, and the optional `--features cuobj` S3/RDMA transport.
@@ -36,7 +33,7 @@ On the build host (or each client host):
 ```bash
 cd <repository root>  # the kvbench repository (holds README.md, kvbench/, scripts/, docs/)
 ./scripts/build_aeiou.sh            # default build: POSIX and S3 over TCP/TLS (Transport Layer Security)
-./scripts/build_aeiou.sh --cuobj    # plus --s3 rdma (NVIDIA cuObject)
+./scripts/build_aeiou.sh --cuobj    # plus --s3 rdma (cuObject)
 ./bin/aeiou --version
 ```
 
@@ -45,27 +42,24 @@ aeiou from [https://github.com/FileSystemGuy/aeiou](https://github.com/FileSyste
 base commit [`fb85f5a6`](https://github.com/FileSystemGuy/aeiou/commit/fb85f5a6) into
 `AEIOU_DIR` (default `<repository root>/.aeiou-src`) if it is absent, applies the patches,
 builds `runner/target/release/aeiou` and links (or with `--copy`, copies) it to `bin/aeiou`.
-Use `--copy` before `kvbench/deploy.sh`, so remote hosts receive a real binary.
+Use `--copy` before placing the binary on remote hosts, so they receive a real file.
 
 - `--features cuobj` compiles a thin C shim (`csrc/cuobj_shim.c`) that loads
   `libcuobjclient.so.1` at run time with `dlopen`/`dlsym`, so there is no compile-time CUDA (Compute Unified Device Architecture)
   dependency. Without this feature, aeiou rejects `--s3 rdma`.
-- Check the RDMA / cuObject environment on each client UVM:
+- Check the RDMA / cuObject environment on each client:
 
 ```bash
 ibv_devinfo | grep -E "hca_id|state|link_layer"     # an RDMA device must be visible
-export CUOBJ_ENV_PATH_JSON=$PWD/kvbench/cuobj.json    # from the repository root
+export CUOBJ_ENV_PATH_JSON=/etc/cuobj.json           # your cuObject client JSON
 ldconfig -p | grep libcuobjclient || echo "Set LD_LIBRARY_PATH to the libcuobjclient.so.1 directory"
 ```
 
-`kvbench/setup-rdma.sh` (run by `./deploy.sh --rdma`) installs the cuObject client runtime and
-writes each host's RDMA interface addresses into `cuobj.json` (`rdma_transport_type` `DC_V1`),
-`cuobj_ext.json` (`EXT_RC_V1`) and `cufile.json`. NVIDIA's cuObject client selects its JSON (JavaScript Object Notation) file with
-`CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`, and does not use `CUFILE_ENV_PATH_JSON` for that
-selection ([cuObject getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)).
-Those notes also require CUDA Toolkit 13.1.1 or later and a compatible NVIDIA GPU driver.
+Install the cuObject client runtime yourself. The cuObject client selects its JSON (JavaScript Object Notation) file with
+`CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`
+([cuObject getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)).
 
-- Point results at a directory on a **separate filesystem** from any POSIX/NFS storage under
+- Point results at a directory on a **separate filesystem** from any POSIX storage under
   test. kvbench records this as `fs_separation_ok` and marks a run INVALID when it fails.
 
 ---
@@ -76,11 +70,11 @@ Before running timed KV-cache (key-value cache) schedules, check that each of th
 storage bandwidth without saturating client CPU (p95 <= 70%) or NIC (network interface card; p95 <= 80% of line rate):
 
 ```bash
-# POSIX / NFS-RDMA ceiling
+# POSIX ceiling
 python3 kvbench/runner.py ceiling \
-  --out /tmp/kvbench_ceil_nfs \
-  --results-prefix /var/tmp/kvbench_res/ceil_nfs \
-  --endpoint /mnt/kv-nfs-rdma/kvbench_ceil \
+  --out /tmp/kvbench_ceil_fs \
+  --results-prefix /var/tmp/kvbench_res/ceil_fs \
+  --endpoint /mnt/shared/kvbench_ceil \
   --protocol posix \
   --object-bytes 16777216 --count 64 --width 8
 
@@ -97,7 +91,7 @@ python3 kvbench/runner.py ceiling \
 # S3/RDMA (cuobj) ceiling: fails loudly, without TCP fallback, if RDMA is unavailable
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
-CUOBJ_ENV_PATH_JSON=$PWD/kvbench/cuobj.json \
+CUOBJ_ENV_PATH_JSON=/etc/cuobj.json \
 python3 kvbench/runner.py ceiling \
   --out /tmp/kvbench_ceil_s3rdma \
   --results-prefix /var/tmp/kvbench_res/ceil_s3rdma \
@@ -172,19 +166,19 @@ prepopulated data.
 
 ## 4. Running across lab storage targets
 
-### 4.1 POSIX / local NVMe or shared NFS / NFS-RDMA
+### 4.1 POSIX / local or shared filesystem
 
 ```bash
 python3 kvbench/plan.py compile \
   --schedule /tmp/sched_p8 \
-  --out /tmp/run_nfs \
-  --protocol posix --run-id lab_nfs
+  --out /tmp/run_fs \
+  --protocol posix --run-id lab_fs
 
 python3 kvbench/runner.py run \
-  --plan /tmp/run_nfs \
-  --out /tmp/out_nfs \
-  --results-prefix /var/tmp/kvbench_res/lab_nfs \
-  --endpoint kv_shared=/mnt/kv-nfs-rdma/lab_nfs \
+  --plan /tmp/run_fs \
+  --out /tmp/out_fs \
+  --results-prefix /var/tmp/kvbench_res/lab_fs \
+  --endpoint kv_shared=/mnt/shared/lab_fs \
   --drop-caches
 ```
 
@@ -224,7 +218,7 @@ is `native`, which writes the final key directly. Confirm in `/tmp/out_s3/teleme
 ```bash
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \
 AWS_ACCESS_KEY_ID=<key> AWS_SECRET_ACCESS_KEY=<secret> AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true \
-CUOBJ_ENV_PATH_JSON=$PWD/kvbench/cuobj.json \
+CUOBJ_ENV_PATH_JSON=/etc/cuobj.json \
 python3 kvbench/runner.py run \
   --plan /tmp/run_s3 \
   --out /tmp/out_s3rdma \

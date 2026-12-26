@@ -31,9 +31,8 @@ trace (AIPerf/Mooncake, Azure, ShareGPT, AgentX, prompt trace v1)
   and its `storage_io_fingerprint` do not depend on P. Adding client hosts adds client CPU, NIC
   (network interface card) and memory without changing the workload.
 - **Tiers.** GPU HBM and host DRAM are simulated. The deep tiers under test are a per-server
-  **local** tier (NVMe, non-volatile memory express) and a **shared** tier for the whole fleet
-  (S3, the S3-compatible object API, or NFS, the Network File System, over TCP, the
-  Transmission Control Protocol, or RDMA, remote direct memory access),
+  **local** tier (a per-server filesystem) and a **shared** tier for the whole fleet
+  (a shared POSIX filesystem, or S3, the S3-compatible object API, over TCP or RDMA),
   in the topologies `--tiers local`, `shared` or `both`.
 - **Load.** In session mode (`--arrival-rate`), sessions arrive as a Poisson stream and keep
   their real timeline. The result is reported against the number of concurrent (live) sessions.
@@ -63,26 +62,23 @@ cd kvbench
 # commit that contains this file before building.
 ./scripts/build_aeiou.sh --copy
 cd kvbench
-cp cluster.env.example cluster.env && vi cluster.env     # HOSTS, S3 endpoints and keys, NFS_EXPORT, targets
-./deploy.sh                                            # kit at /opt/kvbench; bin/aeiou, scripts/ and third_party/ beside it
-./deploy.sh --rdma                                     # only for s3-rdma: NVIDIA cuObject client runtime
+cp cluster.env.example cluster.env && vi cluster.env     # HOSTS, S3_ENDPOINT and keys, FS_ROOT, targets
+# Mount POSIX filesystems yourself. kvbench is a load replayer and does not mount storage.
 ./tests/test_e2e.sh                                    # one-machine POSIX (local-file) self-test; needs bin/aeiou
 
-./curves.sh s3-tcp s3t                                 # storage curve; needs the S3 endpoint in cluster.env
+./curves.sh s3 s3t                                     # storage curve; needs S3_ENDPOINT in cluster.env
 
 source cluster.env; P=${#HOSTS[@]}                     # P = physical client hosts, any P >= 1
 # traces/trace.jsonl is an operator-supplied inference trace in a supported format
 # (see docs/ARCHITECTURE_V4.md). The self-test uses kvbench/tests/mini_trace.jsonl.gz.
 BUILD="--trace traces/trace.jsonl --model mixtral-8x22b --gpu H100 --tp 8 --vnodes 16 --nodes $P \
   --duration-s 3600 --tiers shared --shared-cap-gib 20000" \
-RATES="0.1 0.2 0.3" SHARED_TARGET=s3-tcp ./sessions.sh s3t-shared
+RATES="0.1 0.2 0.3" SHARED_TARGET=s3 ./sessions.sh s3t-shared
 ```
 
-`--tp 8` is the tensor-parallel size (GPUs per simulated server). `deploy.sh` copies `kvbench/`
-to `$REMOTE_DIR` (default `/opt/kvbench`) and copies `bin/aeiou`, `scripts/`, and
-`third_party/` into the parent directory, so the default aeiou path `../bin/aeiou` resolves
-after install. If `bin/aeiou` was not built on the controller, each host needs the same aeiou
-build tools listed above so `setup.sh` can build it.
+`--tp 8` is the tensor-parallel size (GPUs per simulated server). Place the kit, `bin/aeiou`,
+`scripts/`, and `third_party/` on each client so the default aeiou path `../bin/aeiou` resolves.
+Each host needs Python 3 and a built `bin/aeiou`.
 
 `sessions.sh` builds one schedule per arrival rate, replays each at real time, scores it and
 writes `runs/<prefix>-sweep.md` with the highest passing load. `--nodes "$P"` must equal the
@@ -97,7 +93,7 @@ number of entries in `HOSTS`.
 | `docs/ARCHITECTURE_V4.md` | architecture: trace schema, virtual-node tiering, plans, execution, validity |
 | `docs/METHOD.md` | what kvbench measures, the M1-M5 gates, verdicts and the answer it reports |
 | `docs/RUNBOOK.md` | step-by-step runbook from empty client VMs to scored results |
-| `docs/LAB_VALIDATION_RUNBOOK.md` | lab validation across POSIX, NFS, S3 and S3/RDMA targets |
+| `docs/LAB_VALIDATION_RUNBOOK.md` | lab validation across POSIX, S3 and S3/RDMA targets |
 | `docs/PROOF_OF_FIDELITY.md` | B300 + NFSv4.2 RDMA pNFS telemetry mapped to kvbench |
 | `LICENSE` | Apache License 2.0 |
 | `scripts/build_aeiou.sh` | builds `bin/aeiou` from upstream aeiou plus the patches in `third_party/aeiou-pr/` |
@@ -116,10 +112,7 @@ Inside `kvbench/`:
 | `models.py`, `prefill.py`, `gpuprofiles/`, `prefillprofiles/` | KV geometry, GPU templates, GPU prefill (recompute) curves |
 | `targets.py`, `targets/*.env` | storage target definitions |
 | `run.sh`, `sessions.sh`, `sweep.sh`, `curves.sh`, `lib.sh` | controller scripts |
-| `deploy.sh`, `setup.sh`, `setup-rdma.sh`, `mount.sh`, `mount-target.sh` | installation and mounting |
 | `cluster.env.example` | template for `cluster.env` |
-| `cuobj.json`, `cuobj_ext.json` | cuObject client configuration for `s3-rdma`, selected by `CUOBJ_ENV_PATH_JSON` |
-| `cufile.json` | GPUDirect Storage configuration written beside the cuObject files; cuObject file selection does not use it |
 | `tests/` | unit and end-to-end tests, small trace fixture |
 
 ## Storage targets
@@ -129,17 +122,14 @@ lists them. `SHARED_TARGET` and `LOCAL_TARGET` (in `cluster.env` or on the comma
 
 | Target | Tier | Access | Notes |
 |---|---|---|---|
-| `s3-tcp` | shared | aeiou S3, HTTP | `S3_HTTP_ENDPOINT` |
-| `s3-tls` | shared | aeiou S3, HTTPS | `S3_HTTPS_ENDPOINT` |
-| `s3-rdma` | shared | aeiou `--s3 rdma` (NVIDIA cuObject) | needs an aeiou built with `--features cuobj` and `libcuobjclient.so.1` |
-| `nfs-rdma` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `vers=4.2,proto=rdma,port=20049,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
-| `nfs-tcp` | shared | files, O_DIRECT | `vers=4.2,proto=tcp,nconnect=16,rsize=1048576,wsize=1048576,hard,lookupcache=positive,actimeo=1` |
-| `nfs-rdma-uncached` | shared | files, O_DIRECT | as `nfs-rdma`, with `lookupcache=none,actimeo=0` |
-| `nfs-tcp-uncached` | shared | files, O_DIRECT | as `nfs-tcp`, with `lookupcache=none,actimeo=0` |
-| `local-nvme` | local | files, O_DIRECT | filesystem at `/mnt/nvme` on each client host |
+| `shared-fs` | shared | files, O_DIRECT (open flag that bypasses the page cache) | `FS_ROOT` on a filesystem you mounted |
+| `s3` | shared | aeiou S3 | `S3_ENDPOINT` (`http://` or `https://`) |
+| `s3-rdma` | shared | aeiou `--s3 rdma` (cuObject) | needs an aeiou built with `--features cuobj` and `libcuobjclient.so.1` |
+| `local-nvme` | local | files, O_DIRECT | per-server filesystem; default `FS_ROOT` `/mnt/nvme/kvbench` |
 
-The uncached NFS targets turn off client-side attribute and dentry caching, so every lookup
-reaches the server, as an S3 HEAD does.
+POSIX targets do not encode mount options. Mount NFS, a parallel filesystem, or a local disk
+yourself, then point `FS_ROOT` at a writable directory. Setting `FS_ROOT` in the environment
+overrides the target default.
 
 ## Metrics and verdicts
 
@@ -179,8 +169,8 @@ add on top of upstream aeiou:
 - `0001`: timeline execution on S3 object namespaces.
 - `0002`: `--object-direct-put`, so a staged S3 write (`.tmp` + rename) becomes one PUT of the
   final key instead of a CopyObject plus DELETE.
-- `0003`: optional `--features cuobj` with `--s3 rdma`, an S3-over-RDMA transport through
-  NVIDIA cuObject that loads `libcuobjclient.so.1` at run time and never falls back to TCP.
+- `0003`: optional `--features cuobj` with `--s3 rdma`, an S3-over-RDMA transport that loads
+  `libcuobjclient.so.1` at run time and never falls back to TCP.
 
 `scripts/build_aeiou.sh` (add `--cuobj` for S3/RDMA) clones aeiou into `.aeiou-src` if needed,
 applies the patches and installs `bin/aeiou`. Use `--copy` when the binary will be deployed,
@@ -192,6 +182,6 @@ is on `main`, the default raw URL is
 
 ## License
 
-Apache License 2.0 (see [LICENSE](LICENSE)). The optional NVIDIA cuObject client libraries used
+Apache License 2.0 (see [LICENSE](LICENSE)). The optional cuObject client libraries used
 by `s3-rdma` are proprietary, are not distributed with kvbench, and are needed only on
 S3-over-RDMA hosts.

@@ -5,7 +5,7 @@ It covers a local per-server filesystem, a shared POSIX filesystem, S3 (S3-compa
 over TCP, and S3 over RDMA (remote direct memory access).
 POSIX names the local-file interface; `O_DIRECT` is the open flag that bypasses the page cache. kvbench drives storage only through
 the aeiou binary, which is built with the aeiou patches in `third_party/aeiou-pr/`: S3 timeline
-execution, `--object-direct-put`, and the optional `--features cuobj` S3/RDMA transport.
+execution, `--object-direct-put`, and the optional `--features s3-rdma` unified S3/RDMA transport.
 
 No physical client count is assumed. **P** is the number of physical client hosts in `HOSTS`
 (`cluster.env`), and **V** is the number of virtual inference nodes (`--vnodes V`). Any `P >= 1`
@@ -27,13 +27,13 @@ On the build host (or each client host):
    `nightly-2026-10-15` with `rust-src`, `bpf-linker` v0.12.0 on `PATH`, `zstd`, `cc`/`ar`,
    and `git`. Also install `jq` for the fingerprint comparison in section 3. The build needs
    network access to clone aeiou.
-2. Build `aeiou` with the patch series in `third_party/aeiou-pr/`. Add `--cuobj` to enable the
-   optional `cuobj` feature for S3/RDMA:
+2. Build `aeiou` with the patch series in `third_party/aeiou-pr/`. Add `--s3-rdma` to enable the
+   optional `s3-rdma` feature for S3/RDMA:
 
 ```bash
 cd <repository root>  # the kvbench repository (holds README.md, kvbench/, scripts/, docs/)
 ./scripts/build_aeiou.sh            # default build: POSIX and S3 over TCP/TLS (Transport Layer Security)
-./scripts/build_aeiou.sh --cuobj    # plus --s3 rdma (cuObject)
+./scripts/build_aeiou.sh --s3-rdma # plus --s3 rdma, hipobj, or verbs
 ./bin/aeiou --version
 ```
 
@@ -44,9 +44,10 @@ base commit [`fb85f5a6`](https://github.com/FileSystemGuy/aeiou/commit/fb85f5a6)
 builds `runner/target/release/aeiou` and links (or with `--copy`, copies) it to `bin/aeiou`.
 Use `--copy` before placing the binary on remote hosts, so they receive a real file.
 
-- `--features cuobj` compiles a thin C shim (`csrc/cuobj_shim.c`) that loads
-  `libcuobjclient.so.1` at run time with `dlopen`/`dlsym`, so there is no compile-time CUDA (Compute Unified Device Architecture)
-  dependency. Without this feature, aeiou rejects `--s3 rdma`.
+- `--features s3-rdma` builds all three RDMA transports. Each loads its library at run time, so
+  there is no compile-time dependency on those libraries. Without this feature, aeiou rejects
+  `--s3 rdma`, `--s3 hipobj`, and `--s3 verbs`. See
+  [../third_party/aeiou-pr/PR_SUMMARY.md](../third_party/aeiou-pr/PR_SUMMARY.md) for each transport's requirements.
 - Check the RDMA / cuObject environment on each client:
 
 ```bash
@@ -56,8 +57,7 @@ ldconfig -p | grep libcuobjclient || echo "Set LD_LIBRARY_PATH to the libcuobjcl
 ```
 
 Install the cuObject client runtime yourself. The cuObject client selects its JSON (JavaScript Object Notation) file with
-`CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`
-([cuObject getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)).
+`CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`.
 
 - Point results at a directory on a **separate filesystem** from any POSIX storage under
   test. kvbench records this as `fs_separation_ok` and marks a run INVALID when it fails.
@@ -213,7 +213,9 @@ is `native`, which writes the final key directly. Confirm in `/tmp/out_s3/teleme
 - `object_direct_put: true`
 - `object_copy_objects: 0`
 
-### 4.3 S3 over RDMA (`cuobj`, `--s3 rdma --object-direct-put`)
+### 4.3 S3 over RDMA (`--s3 rdma|hipobj|verbs --object-direct-put`)
+
+The example below uses cuObject. Use `--s3 hipobj` or `--s3 verbs` for the other transports.
 
 ```bash
 AWS_ENDPOINT_URL=http://<objects-rdma-vip>:80 \

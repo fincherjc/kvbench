@@ -2,7 +2,7 @@
 """Run kvbench plans (plan.py) with the aeiou binary and collect compact JSON telemetry.
 
   runner.py run --plan PREFIX --out DIR --results-prefix PREFIX --endpoint kv_shared=DIR|s3://bucket/prefix
-                [--endpoint kv_local=DIR] [--s3 async|blocking|rdma] [--object-direct-put] ...
+                [--endpoint kv_local=DIR] [--s3 async|blocking|rdma|hipobj|verbs] [--object-direct-put] ...
   runner.py ceiling --out DIR --results-prefix PREFIX --endpoint DIR|s3://... [--protocol posix|s3]
 
 run writes DIR/telemetry.json: aeiou's report summary, host headroom, fs_separation, and the
@@ -36,6 +36,10 @@ import headroom as headroom_mod  # noqa: E402
 
 
 
+RDMA_MODES = ("rdma", "hipobj", "verbs")
+S3_MODES = ("async", "blocking") + RDMA_MODES
+
+
 def _usable(value: str | None) -> str | None:
     """Return a resolved setting, or None when it is empty or still an unexpanded ${VAR}."""
     if not value:
@@ -54,8 +58,18 @@ def _s3_endpoint(cfg: dict, backend: str) -> str | None:
 
 
 def _cuobj_config(cfg: dict) -> str | None:
-    """cuObject JSON path. NVIDIA selects this file with CUOBJ_ENV_PATH_JSON."""
+    """cuObject JSON path, selected with CUOBJ_ENV_PATH_JSON."""
     return _usable(cfg.get("CUOBJ_ENV_PATH_JSON"))
+
+
+def _target_s3_mode(cfg: dict, cli: str | None = None, default: str = "async") -> str:
+    """S3 mode: CLI argument, then the resolved target (user environment over target defaults)."""
+    mode = cli or cfg.get("S3_MODE") or ("rdma" if cfg.get("BACKEND") == "s3rdma" else default)
+    if cfg.get("BACKEND") == "s3rdma" and mode not in RDMA_MODES:
+        raise SystemExit(f"target {cfg.get('TARGET', 's3-rdma')}: S3/RDMA mode {mode!r} must be one of {', '.join(RDMA_MODES)}")
+    if mode not in S3_MODES:
+        raise SystemExit(f"unknown S3 mode {mode!r}; use one of {', '.join(S3_MODES)}")
+    return mode
 
 
 def find_aeiou_bin(explicit: str | None = None) -> Path:
@@ -420,7 +434,7 @@ def _truthy(v) -> bool:
     return str(v or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def host_endpoints(run_id: str) -> tuple[list[str], dict, str]:
+def host_endpoints(run_id: str, s3_override: str | None = None) -> tuple[list[str], dict, str]:
     """Endpoints and aeiou modes from SHARED_TARGET / LOCAL_TARGET (targets/*.env)."""
     import targets
     eps, env, proto = [], {}, "posix"
@@ -447,9 +461,12 @@ def host_endpoints(run_id: str) -> tuple[list[str], dict, str]:
             if endpoint:
                 env["AWS_ENDPOINT_URL"] = endpoint
                 env["AWS_ENDPOINT_URL_S3"] = endpoint
-            s3_mode = "rdma" if backend == "s3rdma" else cfg.get("S3_MODE", "async")
+            if backend == "s3rdma":
+                s3_mode = _target_s3_mode(cfg, s3_override)
+            else:
+                s3_mode = s3_override or cfg.get("S3_MODE", "async")
             cuobj = _cuobj_config(cfg)
-            if backend == "s3rdma" and cuobj:
+            if backend == "s3rdma" and s3_mode == "rdma" and cuobj:
                 env["CUOBJ_ENV_PATH_JSON"] = cuobj
         else:
             raise SystemExit(f"target {name}: BACKEND {backend!r} is not supported (fs | s3 | s3rdma)")
@@ -498,11 +515,11 @@ def run_host(a) -> dict:
     import plan as plan_mod
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    eps, env, mode = host_endpoints(a.run_id)
+    eps, env, mode = host_endpoints(a.run_id, getattr(a, "s3_mode", None))
     fs_direct = dict(getattr(host_endpoints, "fs_direct", {}))
     os.environ.update(env)
     prefix = out / "plan"
-    proto = "s3" if mode in ("async", "blocking", "rdma") else "posix"
+    proto = "s3" if mode in S3_MODES else "posix"
     p = plan_mod.compile_schedule(a.schedule, prefix, node=a.node, tier=a.tier, protocol=proto, run_id=a.run_id,
                                   speedup=a.speedup, read_only=a.read_only, write_style=a.write_style,
                                   mode=a.mode, prefill_path=a.prefill, duration_s=a.duration,
@@ -528,7 +545,7 @@ def run_host(a) -> dict:
     direct = any(v for ns, v in fs_direct.items() if ns in nss) or _truthy(os.environ.get("FS_DIRECT"))
     has_s3 = any(pr == "s3" for pr in nss.values())
     posix_mode = None
-    if has_posix and has_s3 and mode in ("async", "rdma"):
+    if has_posix and has_s3 and mode in ("async",) + RDMA_MODES:
         # a run with both protocols needs APIs of one kind: event-driven io_uring with async S3
         posix_mode = "io_uring"
     tel = run_plan(prefix, out, results, endpoints=eps, s3_mode=mode if has_s3 else None,
@@ -555,7 +572,7 @@ def main(argv=None) -> int:
     r.add_argument("--results-prefix", required=True)
     r.add_argument("--endpoint", action="append", default=[], help="NS=DIR or NS=s3://bucket/prefix")
     r.add_argument("--root")
-    r.add_argument("--s3", dest="s3_mode", choices=["async", "blocking", "rdma"])
+    r.add_argument("--s3", dest="s3_mode", choices=S3_MODES)
     r.add_argument("--object-direct-put", action="store_true")
     r.add_argument("--posix", dest="posix_mode")
     r.add_argument("--no-clean", action="store_true")
@@ -571,7 +588,7 @@ def main(argv=None) -> int:
     k.add_argument("--object-bytes", type=int, default=1 << 20)
     k.add_argument("--count", type=int, default=16)
     k.add_argument("--width", type=int, default=4)
-    k.add_argument("--s3", dest="s3_mode", default="async", choices=["async", "blocking", "rdma"])
+    k.add_argument("--s3", dest="s3_mode", default=None, choices=S3_MODES)
     k.add_argument("--root")
     k.add_argument("--aeiou-bin")
     h = sub.add_parser("host", help="compile this host's node slice and run it on the configured targets")
@@ -582,6 +599,8 @@ def main(argv=None) -> int:
     h.add_argument("--speedup", type=float, default=1.0)
     h.add_argument("--mode", default="replay", choices=["replay", "cleanup", "prepopulate"])
     h.add_argument("--tier", default="auto", choices=["auto", "local", "shared", "both"])
+    h.add_argument("--s3", dest="s3_mode", default=None, choices=S3_MODES,
+                   help="S3 transport; overrides S3_MODE and the target default")
     h.add_argument("--read-only", "--no-puts", dest="read_only", action="store_true")
     h.add_argument("--write-style", default="native", choices=["native", "staged"])
     h.add_argument("--prefill")
@@ -617,8 +636,8 @@ def main(argv=None) -> int:
                        clean=not a.no_clean, drop_caches=a.drop_caches, aeiou_bin=a.aeiou_bin, node=a.node)
         print(json.dumps({k: tel[k] for k in ("elapsed_s", "bytes_read", "bytes_written", "fs_separation_ok", "staging_would_be_drops")}, indent=1))
     else:
-        endpoint, protocol, s3_mode = a.endpoint, a.protocol, a.s3_mode
-        cli_s3 = a.s3_mode
+        endpoint, protocol = a.endpoint, a.protocol
+        s3_mode = a.s3_mode or "async"
         if a.target:
             import targets
             c = targets.load(a.target)
@@ -630,15 +649,10 @@ def main(argv=None) -> int:
                 ep = _s3_endpoint(c, c["BACKEND"])
                 if ep:
                     os.environ["AWS_ENDPOINT_URL"] = os.environ["AWS_ENDPOINT_URL_S3"] = ep
-                # CLI --s3 wins; otherwise s3-rdma uses rdma and other S3 targets use S3_MODE or the CLI default.
-                if c["BACKEND"] == "s3rdma":
-                    s3_mode = "rdma"
-                elif c.get("S3_MODE"):
-                    s3_mode = c["S3_MODE"]
-                else:
-                    s3_mode = cli_s3
+                # CLI --s3 wins; otherwise use the resolved target (user environment over target defaults).
+                s3_mode = _target_s3_mode(c, a.s3_mode)
                 cuobj = _cuobj_config(c)
-                if cuobj:
+                if cuobj and s3_mode == "rdma":
                     os.environ["CUOBJ_ENV_PATH_JSON"] = cuobj
         if not endpoint:
             raise SystemExit("ceiling needs --endpoint or --target")

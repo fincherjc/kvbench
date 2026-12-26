@@ -51,6 +51,12 @@ target_env() {
   local e=""
   [[ -n "${SHARED_TARGET:-}" ]] && e+="SHARED_TARGET=$(printf '%q' "$SHARED_TARGET") "
   [[ -n "${LOCAL_TARGET:-}" ]] && e+="LOCAL_TARGET=$(printf '%q' "$LOCAL_TARGET") "
+  local v
+  for v in S3_MODE AEIOU_CUOBJ_LIB AEIOU_HIPOBJ_LIB AEIOU_HIPOBJ_NIC AEIOU_HIPOBJ_GPU \
+           AEIOU_IBVERBS_LIB AEIOU_RDMA_VERBS_DEVICE AEIOU_RDMA_VERBS_TOKEN_FORMAT \
+           AEIOU_RDMA_VERBS_TOKEN_TEMPLATE AEIOU_RDMA_VERBS_REPLY_PREFIX; do
+    [[ -n "${!v:-}" ]] && e+="$v=$(printf '%q' "${!v}") "
+  done
   printf '%s' "$e"
 }
 

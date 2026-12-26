@@ -40,11 +40,13 @@ P=${#HOSTS[@]}          # physical client hosts; pass --nodes "$P" when building
 - S3 (S3-compatible object API): a test bucket, access keys, and `S3_ENDPOINT` (`http://` or
   `https://`). `S3_RDMA_ENDPOINT` is optional: if it is unset, `s3-rdma` uses `S3_ENDPOINT`.
   An unset variable is not used as a literal endpoint.
-- S3 over RDMA (remote direct memory access) (`s3-rdma`): an RDMA NIC in each client,
-  `libcuobjclient.so.1`, an aeiou built with `--features cuobj`
-  (`scripts/build_aeiou.sh --cuobj --copy`), and a cuObject client JSON selected by
-  `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`
-  ([cuObject getting started](https://docs.nvidia.com/gpudirect-storage/cuobject/cuobject-client-release-notes/getting-started.html)).
+- S3 over RDMA (remote direct memory access) (`s3-rdma`): an RDMA NIC in each client and an
+  aeiou built with `--features s3-rdma` (`scripts/build_aeiou.sh --s3-rdma --copy`).
+  `S3_MODE` selects the transport: `rdma` (default, cuObject), `hipobj` (hipObject), or `verbs`
+  (standard RDMA verbs). `runner.py host --s3 ...` and `runner.py ceiling --s3 ...` override it.
+  See [third_party/aeiou-pr/PR_SUMMARY.md](third_party/aeiou-pr/PR_SUMMARY.md) for the runtime
+  library and requirements of each transport. cuObject also needs a client JSON selected by
+  `CUOBJ_ENV_PATH_JSON` or `/etc/cuobj.json`.
 - Shared POSIX filesystem: mount it yourself (NFS or any other local-file path) and set
   `FS_ROOT` to a writable directory on that mount. kvbench does not mount storage or record
   mount options.
@@ -60,7 +62,7 @@ git clone https://github.com/fincherjc/kvbench.git
 cd kvbench
 # git clone checks out the default branch, main. If the revision you are reading
 # is not on main yet, check out that branch or commit before building.
-./scripts/build_aeiou.sh --copy          # add --cuobj for s3-rdma
+./scripts/build_aeiou.sh --copy          # add --s3-rdma for s3-rdma
 cd kvbench
 cp cluster.env.example cluster.env && vi cluster.env
 ```
@@ -68,7 +70,7 @@ cp cluster.env.example cluster.env && vi cluster.env
 The repository root holds `README.md`, `DEPLOY.md`, `docs/`, `kvbench/`, `scripts/` and
 `third_party/`; the runnable kit is its `kvbench/` subdirectory. Copy the kit to `$REMOTE_DIR`
 on each client and place `bin/aeiou`, `scripts/`, and `third_party/` in the parent of
-`$REMOTE_DIR`. Pass `--cuobj` to `scripts/build_aeiou.sh` to build S3/RDMA support.
+`$REMOTE_DIR`. Pass `--s3-rdma` to `scripts/build_aeiou.sh` to build S3/RDMA support.
 
 | Variable | Value |
 |---|---|
@@ -80,7 +82,7 @@ on each client and place `bin/aeiou`, `scripts/`, and `third_party/` in the pare
 
 Targets live in `targets/*.env` (`python3 targets.py` lists them): `shared-fs`, `s3`,
 `s3-rdma` and `local-nvme`. Explicit environment variables override target `.env` defaults.
-For `s3-rdma`, set `CUOBJ_ENV_PATH_JSON` to your cuObject client JSON.
+For `s3-rdma` with cuObject, set `CUOBJ_ENV_PATH_JSON` to your cuObject client JSON.
 
 ## 2. Install and check
 
@@ -91,8 +93,8 @@ cd /opt/kvbench
 source cluster.env; for h in "${HOSTS[@]}"; do ssh $h "ibv_devinfo | grep -E 'hca_id|state'"; done
 ```
 
-Install the cuObject client runtime on each host yourself when using `s3-rdma`. kvbench never
-distributes `libcuobjclient.so`.
+Install the selected RDMA client runtime on each host yourself when using `s3-rdma`. kvbench never
+distributes `libcuobjclient.so`, `libhipobj.so`, or `libibverbs.so`.
 
 ## 3. Storage curves (ceiling probes)
 
@@ -200,7 +202,7 @@ To compare a local-only run with a local + shared run at one rate:
 | Symptom | Fix |
 |---|---|
 | `ERROR: schedule ... has N nodes but HOSTS has P` | rebuild with `--nodes "$P"` (P = number of `HOSTS`) |
-| `--s3 rdma` fails at start | check that `bin/aeiou` was built with `--cuobj` and that `libcuobjclient.so.1` is installed |
+| `--s3 rdma`, `hipobj`, or `verbs` fails at start | check that `bin/aeiou` was built with `--s3-rdma` and that the selected transport's runtime library is installed |
 | Objects rejects the cuObject token | Point `CUOBJ_ENV_PATH_JSON` at a cuObject JSON whose transport matches the endpoint |
 | First rate `INVALID` | clients busy (headroom gate or aeiou host lateness): add client hosts and rebuild with the new `--nodes P` (shape invariance keeps the workload identical), use fewer `--read-lanes`, or lower the rate |
 | `INVALID` with an audit mismatch | the clients did not run the same trace, schedule, summary or target file; recopy the kit and rebuild |

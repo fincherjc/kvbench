@@ -18,7 +18,7 @@ or RDMA, or both local and shared. kvbench uses only the Python 3 standard libra
 Run from a clone of `https://github.com/fincherjc/kvbench`. `git clone` checks out the
 default branch, `main`. If the revision you are reading is not on `main` yet, check out that
 branch or commit first. Build the driver from the
-repository root first: `./scripts/build_aeiou.sh --copy` (add `--cuobj` for `s3-rdma`).
+repository root first: `./scripts/build_aeiou.sh --copy` (add `--s3-rdma` for `s3-rdma`).
 The build tools are listed in [../README.md](../README.md).
 The example `cluster.env` defaults `SHARED_TARGET` to `shared-fs`. Point `FS_ROOT` at a
 writable directory on a filesystem you mounted. Use the self-test for a one-machine check.
@@ -100,6 +100,7 @@ sections for audit hashes, clock-skew status and the working set (unique vs clon
 | `LOCAL_FS_ROOT` | `/mnt/nvme/kvbench` | POSIX local-tier directory for `local-nvme` |
 | `S3_ENDPOINT` | unset | S3 endpoint (`http://` or `https://`) used by `s3` and as the `s3-rdma` fallback |
 | `S3_RDMA_ENDPOINT` | unset | optional S3/RDMA endpoint; if unset, `s3-rdma` uses `S3_ENDPOINT` |
+| `S3_MODE` | `rdma` for `s3-rdma`, `async` for `s3` | aeiou `--s3` value; `s3-rdma` accepts `rdma` (cuObject), `hipobj` (hipObject), or `verbs` (standard RDMA verbs) |
 | `CUOBJ_ENV_PATH_JSON` | unset | cuObject client JSON for `s3-rdma` (library default `/etc/cuobj.json`) |
 | `KVBENCH_RESULTS` | `/dev/shm/kvbench-results` | aeiou results directory (separate from POSIX data; shared across clients for multi-host runs) |
 | `KVBENCH_COORDINATOR`, `KVBENCH_COORD_PORT` | `HOSTS[0]`, random port | aeiou coordinator for multi-host runs |
@@ -115,6 +116,6 @@ target `.env` defaults. `${VAR:-default}` expansion in target files still works.
 
 kvbench is licensed under the Apache License 2.0 (see [../LICENSE](../LICENSE)). It has no Python
 package dependencies. aeiou is built separately, with the patches in
-[`../third_party/aeiou-pr/`](../third_party/aeiou-pr/PR_SUMMARY.md). The optional cuObject client
-libraries used by `s3-rdma` are proprietary, are not distributed with
-kvbench, and are needed only on S3-over-RDMA lab hosts.
+[`../third_party/aeiou-pr/`](../third_party/aeiou-pr/PR_SUMMARY.md). The optional RDMA client
+libraries used by `s3-rdma` are not distributed with kvbench and are needed only on
+S3-over-RDMA lab hosts.

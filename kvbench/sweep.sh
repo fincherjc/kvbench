@@ -44,7 +44,7 @@ for T in $TIERS; do
     say "ceiling $T"
     TGT=${SHARED_TARGET:-}; [[ "$T" == "local" ]] && TGT=${LOCAL_TARGET:-}
         OUT=runs/$PREFIX-ceiling-$T
-    all_hosts "$OUT" "$PY runner.py ceiling --out logs/ceiling-$PREFIX-$T --results-prefix ${KVBENCH_RESULTS:-/dev/shm/kvbench-results}/ceil-$T --target '$TGT' --count 64 --width 16"
+    all_hosts "$OUT" "$(target_env) $PY runner.py ceiling --out logs/ceiling-$PREFIX-$T --results-prefix ${KVBENCH_RESULTS:-/dev/shm/kvbench-results}/ceil-$T --target '$TGT' --count 64 --width 16"
     i=0
     for h in "${HOSTS[@]}"; do mkdir -p "$OUT/node$i"; copy_from "$h" "logs/ceiling-$PREFIX-$T" "$OUT/node$i"; i=$((i + 1)); done
     ceil+=("$T=$OUT")

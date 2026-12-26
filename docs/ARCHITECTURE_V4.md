@@ -236,7 +236,7 @@ client shares and that is separate from the data.
 Execution:
 
 - aeiou (Rust) executes the I/O: io_uring or O_DIRECT for POSIX, `object_store` for S3,
-  cuObject for S3/RDMA.
+  cuObject, hipObject, or standard RDMA verbs for S3/RDMA.
 - aeiou dispatches operations at their planned times and measures issue lateness separately from
   storage service time.
 - Horizontal scaling without changing the workload: because of shape invariance, adding client
@@ -306,11 +306,11 @@ The patches in `third_party/aeiou-pr/` extend upstream aeiou (base commit
 - `0002`: `--object-direct-put` for direct-PUT object semantics on KV writes. A staged write
   (`.tmp` + rename) becomes one PUT of the final key instead of CopyObject + DELETE. The report
   records `object_direct_put` and `object_copy_objects`.
-- `0003`: optional `--features cuobj` with `--s3 rdma`. A small C shim over `libcuobjclient` is
-  loaded at run time, so default builds need no CUDA (Compute Unified Device Architecture). Requests are SigV4-signed (AWS Signature
-  Version 4) with `x-amz-rdma-token`, the `x-amz-rdma-reply` header is checked, there is no TCP
-  fallback, and buffers come from registered pools. TCP is the Transmission Control Protocol. kvbench selects the cuObject JSON (JavaScript Object Notation) file
-  through `CUOBJ_ENV_PATH_JSON`. NVIDIA's cuObject client notes say the client does not use
-  `CUFILE_ENV_PATH_JSON` for configuration-file selection.
+- `0003`: optional `--features s3-rdma` with `--s3 rdma` (cuObject), `--s3 hipobj` (hipObject),
+  and `--s3 verbs` (standard RDMA verbs). The selected library is loaded at run time. All three
+  share SigV4-signed (Signature Version 4) requests with `x-amz-rdma-token`, checks of the
+  `x-amz-rdma-reply` header, and registered buffer pools, with no TCP fallback. TCP is the
+  Transmission Control Protocol. kvbench selects the cuObject JSON (JavaScript Object Notation) file
+  through `CUOBJ_ENV_PATH_JSON`.
 
 Verdict policy is not part of the patches; it stays in kvbench.
